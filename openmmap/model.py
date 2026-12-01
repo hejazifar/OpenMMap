@@ -1,0 +1,1120 @@
+"""Object model for MindManager (.mmap) documents.
+
+The model is a thin wrapper around the original XML tree: every :class:`Topic`
+points at its ``<ap:Topic>`` element and reads/writes that element directly.
+Anything this editor does not understand (map styles, spreadsheets, custom
+properties, ...) stays in the tree untouched, so maps round-trip losslessly.
+
+An .mmap file is a ZIP archive.  ``Document.xml`` holds the map; other entries
+(``bin/*`` images and attachments, ``Preview.png``, ...) are kept as raw bytes.
+"""
+from __future__ import annotations
+
+import base64
+import copy
+import io
+import math
+import os
+import re
+import tempfile
+import uuid
+import zipfile
+import xml.etree.ElementTree as ET
+from html import escape as _escape
+from typing import Iterator
+
+from . import notes as _notes
+from .ns import (
+    AP_NS, COR_NS, DLT_NS, PRI_NS, TOPIC_ORDER, XHTML_NS, XSI_NS, XSI_TYPE, DEFAULT_PREFIXES,
+    ap, argb_to_rgb, cor, ensure_child, fmt_bool, insert_ordered, local, new_oid,
+    parse_bool, register_prefixes, rgb_to_argb, scan_namespaces, xh,
+)
+
+
+class MapFormatError(Exception):
+    """Raised when a file is not a readable MindManager map."""
+
+
+DOCUMENT_XML = "Document.xml"
+CLIP_NS = "urn:openmmap:clipboard"
+MMARCH = "mmarch://"
+
+SHAPES = ("RoundedRectangle", "Rectangle", "Oval", "Capsule", "Hexagon", "Line", "None")
+IMAGE_TYPES = {
+    "png": "urn:mindjet:PngImage", "jpg": "urn:mindjet:JpegImage", "jpeg": "urn:mindjet:JpegImage",
+    "gif": "urn:mindjet:GifImage", "bmp": "urn:mindjet:BmpImage",
+}
+_VIEW_ORDER = ["Collapsed", "Color", "SubTopicShape"]
+
+_TEMPLATE = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+    '<ap:Map xmlns:ap="{ap}" xmlns:cor="{cor}" xmlns:pri="{pri}" xmlns:xsi="{xsi}" '
+    'xsi:schemaLocation="{ap} {ap} {cor} {cor} {dlt} {dlt} {pri} {pri}">'
+    '<ap:OneTopic><ap:Topic OId="{oid}">'
+    '<ap:Text PlainText="{text}" ReadOnly="false"><ap:Font/></ap:Text>'
+    "</ap:Topic></ap:OneTopic></ap:Map>"
+)
+
+
+def normalize_shape(value: str | None) -> str | None:
+    if not value:
+        return None
+    v = value.rsplit(":", 1)[-1].lower()
+    if "round" in v:
+        return "RoundedRectangle"
+    if "oval" in v or "ellipse" in v or "circle" in v:
+        return "Oval"
+    if "capsule" in v or "pill" in v:
+        return "Capsule"
+    if "hex" in v:
+        return "Hexagon"
+    if "line" in v:
+        return "Line"
+    if "none" in v or "nobox" in v:
+        return "None"
+    if "rect" in v:
+        return "Rectangle"
+    return "RoundedRectangle"
+
+
+def _parse_date(value: str | None) -> str | None:
+    if not value:
+        return None
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", value)
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else None
+
+
+def assign_sides(topics: list) -> dict:
+    """Decide left/right placement of main topics in a balanced map.
+
+    Uses the sign of each topic's stored Offset when present; otherwise the
+    first half goes to the right and the rest to the left (clockwise order).
+    """
+    sides: dict = {}
+    if not topics:
+        return sides
+    if not any(t.offset is not None for t in topics):
+        k = math.ceil(len(topics) / 2)
+        for i, t in enumerate(topics):
+            sides[t.oid] = 1 if i < k else -1
+        return sides
+    right = left = 0
+    for t in topics:
+        off = t.offset
+        if off is not None:
+            s = -1 if off[0] < 0 else 1
+            sides[t.oid] = s
+            if s > 0:
+                right += 1
+            else:
+                left += 1
+    for t in topics:
+        if t.oid not in sides:
+            s = 1 if right <= left else -1
+            sides[t.oid] = s
+            if s > 0:
+                right += 1
+            else:
+                left += 1
+    return sides
+
+
+# =============================================================================
+class Topic:
+    """A topic of the map.  ``kind`` is one of central/child/floating/callout."""
+
+    def __init__(self, doc: "MapDocument", el: ET.Element, parent: "Topic | None",
+                 kind: str, container: ET.Element | None):
+        self.doc = doc
+        self.el = el
+        self.parent = parent
+        self.kind = kind
+        self.container = container
+        self.children: list[Topic] = []
+        self.floating: list[Topic] = []
+        self.callouts: list[Topic] = []
+
+    def __repr__(self) -> str:
+        return f"<Topic {self.text!r} {self.kind}>"
+
+    # ------------------------------------------------------------ structure
+    @property
+    def oid(self) -> str:
+        return self.el.get("OId", "")
+
+    @property
+    def is_central(self) -> bool:
+        return self.kind == "central"
+
+    @property
+    def is_main(self) -> bool:
+        return self.kind == "child" and self.parent is not None and self.parent.is_central
+
+    @property
+    def depth(self) -> int:
+        d, t = 0, self
+        while t.parent is not None:
+            d, t = d + 1, t.parent
+        return d
+
+    def ancestors(self) -> Iterator["Topic"]:
+        t = self.parent
+        while t is not None:
+            yield t
+            t = t.parent
+
+    def is_ancestor_of(self, other: "Topic") -> bool:
+        return any(a is self for a in other.ancestors())
+
+    def iter_subtree(self, floating: bool = True, callouts: bool = True) -> Iterator["Topic"]:
+        yield self
+        for c in self.children:
+            yield from c.iter_subtree(floating, callouts)
+        if callouts:
+            for c in self.callouts:
+                yield from c.iter_subtree(floating, callouts)
+        if floating:
+            for f in self.floating:
+                yield from f.iter_subtree(floating, callouts)
+
+    def siblings(self) -> list["Topic"]:
+        if self.parent is None:
+            return [self]
+        return {"child": self.parent.children, "floating": self.parent.floating,
+                "callout": self.parent.callouts}[self.kind]
+
+    def index_in_parent(self) -> int:
+        sib = self.siblings()
+        return next(i for i, t in enumerate(sib) if t is self)
+
+    # ------------------------------------------------------------ helpers
+    def _ensure(self, name: str) -> ET.Element:
+        return ensure_child(self.el, name, TOPIC_ORDER)
+
+    def _remove(self, name: str) -> None:
+        for e in self.el.findall(ap(name)):
+            self.el.remove(e)
+
+    def _view_el(self, name: str, create: bool = False) -> ET.Element | None:
+        vg = self.el.find(ap("TopicViewGroup"))
+        if vg is not None:
+            e = vg.find(ap(name))
+            if e is not None:
+                return e
+        e = self.el.find(ap(name))
+        if e is not None or not create:
+            return e
+        if vg is None:
+            vg = self._ensure("TopicViewGroup")
+            vg.set("ViewIndex", "0")
+        return ensure_child(vg, name, _VIEW_ORDER)
+
+    # ------------------------------------------------------------ text & font
+    @property
+    def text(self) -> str:
+        t = self.el.find(ap("Text"))
+        return t.get("PlainText", "") if t is not None else ""
+
+    @text.setter
+    def text(self, value: str) -> None:
+        t = self._ensure("Text")
+        t.set("PlainText", value)
+        for c in list(t):
+            if local(c.tag) != "Font":  # stale rich-text runs would override PlainText
+                t.remove(c)
+        if t.find(ap("Font")) is None:
+            ET.SubElement(t, ap("Font"))
+
+    def _font(self, create: bool = False) -> ET.Element | None:
+        t = self.el.find(ap("Text"))
+        if t is None:
+            if not create:
+                return None
+            t = self._ensure("Text")
+            t.set("PlainText", "")
+        f = t.find(ap("Font"))
+        if f is None and create:
+            f = ET.SubElement(t, ap("Font"))
+        return f
+
+    def _font_get(self, attr: str) -> str | None:
+        f = self._font()
+        return None if f is None else f.get(attr)
+
+    def _font_set(self, attr: str, value: str | None) -> None:
+        if value is None:
+            f = self._font()
+            if f is not None:
+                f.attrib.pop(attr, None)
+        else:
+            self._font(create=True).set(attr, value)
+
+    def _font_bool(self, attr):
+        return parse_bool(self._font_get(attr))
+
+    def _set_font_bool(self, attr, value):
+        self._font_set(attr, None if value is None else fmt_bool(value))
+
+    bold = property(lambda s: s._font_bool("Bold"), lambda s, v: s._set_font_bool("Bold", v))
+    italic = property(lambda s: s._font_bool("Italic"), lambda s, v: s._set_font_bool("Italic", v))
+    underline = property(lambda s: s._font_bool("Underline"), lambda s, v: s._set_font_bool("Underline", v))
+    strikethrough = property(lambda s: s._font_bool("Strikethrough"),
+                             lambda s, v: s._set_font_bool("Strikethrough", v))
+
+    @property
+    def font_name(self) -> str | None:
+        return self._font_get("Name") or None
+
+    @font_name.setter
+    def font_name(self, value: str | None) -> None:
+        self._font_set("Name", value or None)
+
+    @property
+    def font_size(self) -> float | None:
+        v = self._font_get("Size")
+        try:
+            return float(v) if v else None
+        except ValueError:
+            return None
+
+    @font_size.setter
+    def font_size(self, value: float | None) -> None:
+        self._font_set("Size", None if not value else f"{value:g}")
+
+    @property
+    def text_color(self) -> str | None:
+        return argb_to_rgb(self._font_get("Color"))
+
+    @text_color.setter
+    def text_color(self, value: str | None) -> None:
+        self._font_set("Color", None if value is None else rgb_to_argb(value))
+
+    # ------------------------------------------------------------ view properties
+    def _color_get(self, attr: str) -> str | None:
+        e = self._view_el("Color")
+        return argb_to_rgb(e.get(attr)) if e is not None else None
+
+    def _color_set(self, attr: str, value: str | None) -> None:
+        if value is None:
+            e = self._view_el("Color")
+            if e is not None:
+                e.attrib.pop(attr, None)
+        else:
+            self._view_el("Color", create=True).set(attr, rgb_to_argb(value))
+
+    fill_color = property(lambda s: s._color_get("FillColor"), lambda s, v: s._color_set("FillColor", v))
+    line_color = property(lambda s: s._color_get("LineColor"), lambda s, v: s._color_set("LineColor", v))
+
+    @property
+    def collapsed(self) -> bool:
+        e = self._view_el("Collapsed")
+        return bool(e is not None and parse_bool(e.get("Collapsed")))
+
+    @collapsed.setter
+    def collapsed(self, value: bool) -> None:
+        if not value and self._view_el("Collapsed") is None:
+            return
+        self._view_el("Collapsed", create=True).set("Collapsed", fmt_bool(bool(value)))
+
+    @property
+    def shape(self) -> str | None:
+        e = self._view_el("SubTopicShape")
+        return normalize_shape(e.get("SubTopicShape")) if e is not None else None
+
+    @shape.setter
+    def shape(self, value: str | None) -> None:
+        if value is None:
+            e = self._view_el("SubTopicShape")
+            if e is not None:
+                e.attrib.pop("SubTopicShape", None)
+        else:
+            self._view_el("SubTopicShape", create=True).set("SubTopicShape", "urn:mindjet:" + value)
+
+    def clear_formatting(self) -> None:
+        f = self._font()
+        if f is not None:
+            for a in ("Bold", "Italic", "Underline", "Strikethrough", "Name", "Size", "Color"):
+                f.attrib.pop(a, None)
+        self.fill_color = None
+        self.line_color = None
+        self.shape = None
+
+    # ------------------------------------------------------------ position
+    @property
+    def offset(self) -> tuple[float, float] | None:
+        e = self.el.find(ap("Offset"))
+        if e is None:
+            return None
+        try:
+            return float(e.get("CX", "0")), float(e.get("CY", "0"))
+        except ValueError:
+            return None
+
+    def set_offset(self, cx: float, cy: float) -> None:
+        e = self._ensure("Offset")
+        e.set("CX", f"{cx:.2f}")
+        e.set("CY", f"{cy:.2f}")
+
+    def clear_offset(self) -> None:
+        self._remove("Offset")
+
+    # ------------------------------------------------------------ notes
+    def _notes_data(self) -> ET.Element | None:
+        g = self.el.find(ap("NotesGroup"))
+        return None if g is None else g.find(ap("NotesXhtmlData"))
+
+    @property
+    def has_notes(self) -> bool:
+        g = self.el.find(ap("NotesGroup"))
+        if g is None:
+            return False
+        return bool(self.notes_plain.strip()) or any(e.tag == xh("img") for e in g.iter())
+
+    @property
+    def notes_html(self) -> str:
+        d = self._notes_data()
+        if d is None:
+            g = self.el.find(ap("NotesGroup"))
+            if g is not None:
+                for e in g.iter():
+                    if e.get("PreviewPlainText"):
+                        return _notes.plain_to_html(e.get("PreviewPlainText"))
+            return ""
+        html_el = d.find(xh("html"))
+        if html_el is None:
+            return _notes.plain_to_html(d.get("PreviewPlainText", ""))
+        return _notes.xhtml_to_html(html_el)
+
+    @property
+    def notes_plain(self) -> str:
+        d = self._notes_data()
+        if d is None:
+            g = self.el.find(ap("NotesGroup"))
+            if g is not None:
+                for e in g.iter():
+                    if e.get("PreviewPlainText"):
+                        return e.get("PreviewPlainText")
+            return ""
+        html_el = d.find(xh("html"))
+        if html_el is not None:
+            return _notes.xhtml_to_plain(html_el)
+        return d.get("PreviewPlainText", "")
+
+    def set_notes(self, html: str | None, plain: str | None = None) -> None:
+        if not html:
+            self._remove("NotesGroup")
+            return
+        xhtml_el = _notes.html_to_xhtml(html)
+        if plain is None:
+            plain = _notes.xhtml_to_plain(xhtml_el)
+        if not plain.strip() and not any(e.tag == xh("img") for e in xhtml_el.iter()):
+            self._remove("NotesGroup")
+            return
+        g = self._ensure("NotesGroup")
+        for c in list(g):
+            g.remove(c)
+        d = ET.SubElement(g, ap("NotesXhtmlData"), {"PreviewPlainText": plain})
+        d.append(xhtml_el)
+
+    # ------------------------------------------------------------ hyperlink
+    @property
+    def hyperlink(self) -> str | None:
+        e = self.el.find(ap("Hyperlink"))
+        return (e.get("Url") or None) if e is not None else None
+
+    @hyperlink.setter
+    def hyperlink(self, url: str | None) -> None:
+        if not url:
+            self._remove("Hyperlink")
+            return
+        e = self._ensure("Hyperlink")
+        e.set("Url", url)
+        if "Absolute" not in e.attrib:
+            e.set("Absolute", "true")
+
+    # ------------------------------------------------------------ icons
+    def _icons_container(self, create: bool = False) -> ET.Element | None:
+        g = self.el.find(ap("IconsGroup"))
+        if g is None:
+            if not create:
+                return None
+            g = self._ensure("IconsGroup")
+        c = g.find(ap("Icons"))
+        if c is None and create:
+            c = ET.SubElement(g, ap("Icons"))
+        return c
+
+    @property
+    def icons(self) -> list[str]:
+        c = self._icons_container()
+        if c is None:
+            return []
+        return [e.get("IconType") or "custom" for e in c.findall(ap("Icon"))]
+
+    def has_icon(self, icon_type: str) -> bool:
+        return icon_type in self.icons
+
+    def add_icon(self, icon_type: str) -> None:
+        if self.has_icon(icon_type):
+            return
+        c = self._icons_container(create=True)
+        ET.SubElement(c, ap("Icon"), {XSI_TYPE: "ap:StockIcon", "IconType": icon_type})
+
+    def remove_icon(self, icon_type: str) -> None:
+        c = self._icons_container()
+        if c is None:
+            return
+        for e in c.findall(ap("Icon")):
+            if e.get("IconType") == icon_type:
+                c.remove(e)
+        if not c.findall(ap("Icon")):
+            self._remove("IconsGroup")
+
+    def clear_icons(self) -> None:
+        self._remove("IconsGroup")
+
+    # ------------------------------------------------------------ task info
+    def _task(self, create: bool = False) -> ET.Element | None:
+        e = self.el.find(ap("Task"))
+        if e is None and create:
+            e = self._ensure("Task")
+        return e
+
+    def _task_set(self, attr: str, value: str | None) -> None:
+        if value is None or value == "":
+            e = self._task()
+            if e is None:
+                return
+            e.attrib.pop(attr, None)
+            if not e.attrib and len(e) == 0:
+                self.el.remove(e)
+        else:
+            self._task(create=True).set(attr, value)
+
+    def _task_get(self, attr: str) -> str | None:
+        e = self._task()
+        return None if e is None else e.get(attr)
+
+    @property
+    def priority(self) -> int | None:
+        m = re.search(r"Prio(\d)", self._task_get("TaskPriority") or "")
+        return int(m.group(1)) if m else None
+
+    @priority.setter
+    def priority(self, value: int | None) -> None:
+        self._task_set("TaskPriority", f"urn:mindjet:Prio{int(value)}" if value else None)
+
+    @property
+    def progress(self) -> int | None:
+        v = self._task_get("TaskPercentage")
+        try:
+            return int(float(v)) if v not in (None, "") else None
+        except ValueError:
+            return None
+
+    @progress.setter
+    def progress(self, value: int | None) -> None:
+        self._task_set("TaskPercentage", None if value is None else str(max(0, min(100, int(value)))))
+
+    @property
+    def start_date(self) -> str | None:
+        return _parse_date(self._task_get("StartDate"))
+
+    @start_date.setter
+    def start_date(self, value: str | None) -> None:
+        self._task_set("StartDate", f"{value}T00:00:00" if value else None)
+
+    @property
+    def due_date(self) -> str | None:
+        return _parse_date(self._task_get("DueDate"))
+
+    @due_date.setter
+    def due_date(self, value: str | None) -> None:
+        self._task_set("DueDate", f"{value}T00:00:00" if value else None)
+
+    @property
+    def resources(self) -> str | None:
+        return self._task_get("Resources") or None
+
+    @resources.setter
+    def resources(self, value: str | None) -> None:
+        self._task_set("Resources", value.strip() if value else None)
+
+    # ------------------------------------------------------------ tags / text labels
+    @property
+    def labels(self) -> list[str]:
+        g = self.el.find(ap("TextLabels"))
+        if g is None:
+            return []
+        return [e.get("TextLabelName", "") for e in g.findall(ap("TextLabel")) if e.get("TextLabelName")]
+
+    @labels.setter
+    def labels(self, names: list[str]) -> None:
+        wanted: list[str] = []
+        for n in names:
+            n = n.strip()
+            if n and n not in wanted:
+                wanted.append(n)
+        g = self.el.find(ap("TextLabels"))
+        if not wanted:
+            if g is not None:
+                self.el.remove(g)
+            return
+        if g is None:
+            g = self._ensure("TextLabels")
+        existing = {}
+        for e in g.findall(ap("TextLabel")):
+            name = e.get("TextLabelName", "")
+            if name in wanted and name not in existing:
+                existing[name] = e
+            else:
+                g.remove(e)
+        for name in wanted:
+            if name not in existing:
+                ET.SubElement(g, ap("TextLabel"), {"TextLabelName": name})
+
+    # ------------------------------------------------------------ image
+    @property
+    def image_uri(self) -> str | None:
+        img = self.el.find(ap("Image"))
+        if img is None:
+            return None
+        for e in img.iter(cor("Uri")):
+            if e.text and e.text.strip():
+                return e.text.strip()
+        return None
+
+    @property
+    def image_size(self) -> tuple[float, float] | None:
+        img = self.el.find(ap("Image"))
+        if img is None:
+            return None
+        sz = img.find(".//" + ap("ImageSize"))
+        if sz is None:
+            return None
+        try:
+            return float(sz.get("Width", "0")), float(sz.get("Height", "0"))
+        except ValueError:
+            return None
+
+    def set_image(self, data: bytes, ext: str, width: float | None = None,
+                  height: float | None = None) -> None:
+        ext = ext.lower().lstrip(".")
+        uri = self.doc.add_part(data, ext)
+        self._remove("Image")
+        img = self._ensure("Image")
+        d = ET.SubElement(img, ap("ImageData"), {"ImageType": IMAGE_TYPES.get(ext, "urn:mindjet:PngImage")})
+        u = ET.SubElement(d, cor("Uri"))
+        u.text = uri
+        if width and height:
+            ET.SubElement(img, ap("ImageSize"), {"Width": f"{width:.2f}", "Height": f"{height:.2f}"})
+
+    def remove_image(self) -> None:
+        self._remove("Image")
+
+    # ------------------------------------------------------------ attachments
+    @property
+    def attachments(self) -> list[tuple[str, str | None]]:
+        g = self.el.find(ap("Attachments"))
+        result: list = []
+        if g is None:
+            return result
+        for a in g.findall(ap("Attachment")):
+            uri = next((u.text.strip() for u in a.iter(cor("Uri")) if u.text and u.text.strip()), None)
+            name = a.get("FileName") or (uri.rsplit("/", 1)[-1] if uri else "attachment")
+            result.append((name, uri))
+        return result
+
+    def add_attachment(self, filename: str, data: bytes) -> None:
+        ext = os.path.splitext(filename)[1].lstrip(".") or "bin"
+        uri = self.doc.add_part(data, ext)
+        g = self._ensure("Attachments")
+        a = ET.SubElement(g, ap("Attachment"), {"OId": new_oid(), "FileName": os.path.basename(filename)})
+        d = ET.SubElement(a, ap("AttachmentData"), {"AttachmentId": new_oid()})
+        u = ET.SubElement(d, cor("Uri"))
+        u.text = uri
+
+    def remove_attachment(self, index: int) -> None:
+        g = self.el.find(ap("Attachments"))
+        if g is None:
+            return
+        items = g.findall(ap("Attachment"))
+        if 0 <= index < len(items):
+            g.remove(items[index])
+        if not g.findall(ap("Attachment")):
+            self.el.remove(g)
+
+    # ------------------------------------------------------------ boundary
+    @property
+    def has_boundary(self) -> bool:
+        return self.el.find(ap("Boundary")) is not None
+
+    @has_boundary.setter
+    def has_boundary(self, value: bool) -> None:
+        if value and not self.has_boundary:
+            self._ensure("Boundary")
+        elif not value:
+            self._remove("Boundary")
+
+
+# =============================================================================
+class Relationship:
+    """A relationship line between two topics (stored at map level)."""
+
+    def __init__(self, doc: "MapDocument", el: ET.Element):
+        self.doc = doc
+        self.el = el
+
+    @property
+    def oid(self) -> str:
+        return self.el.get("OId", "")
+
+    def _ref(self, index: int) -> str | None:
+        groups = self.el.findall(ap("ConnectionGroup"))
+        chosen = None
+        for g in groups:
+            if g.get("Index") == str(index):
+                chosen = g
+                break
+        if chosen is None and len(groups) > index and all(g.get("Index") is None for g in groups):
+            chosen = groups[index]
+        if chosen is None:
+            return None
+        for e in chosen.iter():
+            if e.get("OIdRef"):
+                return e.get("OIdRef")
+        return None
+
+    @property
+    def source(self) -> str | None:
+        return self._ref(0)
+
+    @property
+    def target(self) -> str | None:
+        return self._ref(1)
+
+
+# =============================================================================
+class MapDocument:
+    """A MindManager map loaded from / saved to an .mmap file."""
+
+    def __init__(self) -> None:
+        self.map_el: ET.Element | None = None
+        self.parts: dict[str, bytes] = {}
+        self.doc_part_name = DOCUMENT_XML
+        self.prefixes: dict = {}
+        self.path: str | None = None
+        self.root: Topic | None = None
+        self.relationships: list[Relationship] = []
+        self._index: dict[str, Topic] = {}
+        self._added_parts: set[str] = set()
+
+    # ------------------------------------------------------------ construction / IO
+    @classmethod
+    def new(cls, text: str = "Central Topic") -> "MapDocument":
+        doc = cls()
+        xml = _TEMPLATE.format(ap=AP_NS, cor=COR_NS, pri=PRI_NS, xsi=XSI_NS, dlt=DLT_NS,
+                               oid=new_oid(), text=_escape(text, quote=True))
+        doc._set_xml(xml.encode("utf-8"))
+        return doc
+
+    @classmethod
+    def load(cls, path: str) -> "MapDocument":
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        doc = cls.from_bytes(raw)
+        doc.path = path
+        return doc
+
+    @classmethod
+    def from_bytes(cls, raw: bytes) -> "MapDocument":
+        doc = cls()
+        if zipfile.is_zipfile(io.BytesIO(raw)):
+            xml_data = None
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                for info in z.infolist():
+                    if info.is_dir():
+                        continue
+                    data = z.read(info.filename)
+                    if xml_data is None and info.filename.lower() == "document.xml":
+                        xml_data = data
+                        doc.doc_part_name = info.filename
+                    else:
+                        doc.parts[info.filename] = data
+            if xml_data is None:
+                raise MapFormatError("Not a MindManager map: Document.xml is missing.")
+        else:
+            xml_data = raw  # an extracted Document.xml
+        doc._set_xml(xml_data)
+        return doc
+
+    def _set_xml(self, data: bytes) -> None:
+        try:
+            self.prefixes = scan_namespaces(data)
+            register_prefixes(self.prefixes)
+            root = ET.fromstring(data)
+        except ET.ParseError as exc:
+            raise MapFormatError(f"Invalid map XML: {exc}") from exc
+        if local(root.tag) != "Map":
+            raise MapFormatError("Not a MindManager map: root element is not <ap:Map>.")
+        self.map_el = root
+        self.refresh()
+
+    def to_xml(self) -> bytes:
+        register_prefixes(DEFAULT_PREFIXES)
+        register_prefixes(self.prefixes)
+        used: set = set()
+        for el in self.map_el.iter():
+            if isinstance(el.tag, str) and el.tag.startswith("{"):
+                used.add(el.tag[1:].split("}")[0])
+            for k in el.attrib:
+                if k.startswith("{"):
+                    used.add(k[1:].split("}")[0])
+        # Keep declarations of namespaces the original file declared but that are
+        # only referenced from attribute values (e.g. xsi:schemaLocation).
+        extra = {f"xmlns:{p}": u for p, u in self.prefixes.items() if p and u not in used}
+        for k, v in extra.items():
+            self.map_el.set(k, v)
+        try:
+            body = ET.tostring(self.map_el, encoding="unicode")
+        finally:
+            for k in extra:
+                self.map_el.attrib.pop(k, None)
+        return ('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n' + body).encode("utf-8")
+
+    def save(self, path: str | None = None, preview_png: bytes | None = None) -> None:
+        path = path or self.path
+        if not path:
+            raise ValueError("No file name given")
+        self._prune_unused_parts()
+        xml = self.to_xml()
+        parts = dict(self.parts)
+        if preview_png is not None:
+            name = next((n for n in parts if n.lower() == "preview.png"), "Preview.png")
+            parts[name] = preview_png
+        folder = os.path.dirname(os.path.abspath(path))
+        fd, tmp = tempfile.mkstemp(prefix=".~", suffix=".mmap", dir=folder)
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr(self.doc_part_name, xml)
+                for name, data in parts.items():
+                    z.writestr(name, data)
+            os.replace(tmp, path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+        self.path = path
+
+    # ------------------------------------------------------------ undo support
+    def snapshot(self) -> bytes:
+        return ET.tostring(self.map_el)
+
+    def restore(self, data: bytes) -> None:
+        self.map_el = ET.fromstring(data)
+        self.refresh()
+
+    # ------------------------------------------------------------ wrapper tree
+    def refresh(self) -> None:
+        """Rebuild the Topic wrapper tree from the XML (after structural edits)."""
+        self._index = {}
+        one = self.map_el.find(ap("OneTopic"))
+        if one is None:
+            one = ET.Element(ap("OneTopic"))
+            self.map_el.insert(0, one)
+        cel = one.find(ap("Topic"))
+        if cel is None:
+            cel = self.new_topic_element("Central Topic")
+            one.append(cel)
+        self.root = self._build(cel, None, "central", one)
+        # Some files keep floating topics at map level.
+        mf = self.map_el.find(ap("FloatingTopics"))
+        if mf is not None:
+            for fel in mf.findall(ap("Topic")):
+                self.root.floating.append(self._build(fel, self.root, "floating", mf))
+        rels = self.map_el.find(ap("Relationships"))
+        self.relationships = []
+        if rels is not None:
+            for rel in rels.findall(ap("Relationship")):
+                if not rel.get("OId"):
+                    rel.set("OId", new_oid())
+                self.relationships.append(Relationship(self, rel))
+
+    def _build(self, el, parent, kind, container) -> Topic:
+        oid = el.get("OId")
+        if not oid or oid in self._index:
+            el.set("OId", new_oid())
+        t = Topic(self, el, parent, kind, container)
+        self._index[t.oid] = t
+        for name, k, lst in (("SubTopics", "child", t.children),
+                             ("FloatingTopics", "floating", t.floating),
+                             ("Callouts", "callout", t.callouts)):
+            cont = el.find(ap(name))
+            if cont is not None:
+                for cel in cont.findall(ap("Topic")):
+                    lst.append(self._build(cel, t, k, cont))
+        return t
+
+    # ------------------------------------------------------------ queries
+    def topic(self, oid: str | None) -> Topic | None:
+        return self._index.get(oid) if oid else None
+
+    def all_topics(self) -> Iterator[Topic]:
+        return self.root.iter_subtree()
+
+    def relationship(self, oid: str) -> Relationship | None:
+        return next((r for r in self.relationships if r.oid == oid), None)
+
+    def main_sides(self) -> dict:
+        return assign_sides(self.root.children)
+
+    # ------------------------------------------------------------ binary parts
+    def get_part(self, uri: str | None) -> bytes | None:
+        if not uri:
+            return None
+        name = uri[len(MMARCH):] if uri.startswith(MMARCH) else uri
+        data = self.parts.get(name)
+        if data is None:  # tolerate case differences
+            low = name.lower()
+            data = next((v for k, v in self.parts.items() if k.lower() == low), None)
+        return data
+
+    def add_part(self, data: bytes, ext: str) -> str:
+        name = f"bin/{uuid.uuid4().hex}.{ext or 'bin'}"
+        self.parts[name] = data
+        self._added_parts.add(name)
+        return MMARCH + name
+
+    def _prune_unused_parts(self) -> None:
+        """Drop binary parts this session added that nothing references any more."""
+        if not self._added_parts:
+            return
+        refs = {(e.text or "").strip() for e in self.map_el.iter(cor("Uri"))}
+        for name in list(self._added_parts):
+            if MMARCH + name not in refs:
+                self.parts.pop(name, None)
+                self._added_parts.discard(name)
+
+    # ------------------------------------------------------------ structural edits
+    @staticmethod
+    def new_topic_element(text: str = "") -> ET.Element:
+        el = ET.Element(ap("Topic"), {"OId": new_oid()})
+        t = ET.SubElement(el, ap("Text"), {"PlainText": text, "ReadOnly": "false"})
+        ET.SubElement(t, ap("Font"))
+        return el
+
+    def _container_el(self, parent: Topic, kind: str) -> ET.Element:
+        name = {"child": "SubTopics", "floating": "FloatingTopics", "callout": "Callouts"}[kind]
+        return ensure_child(parent.el, name, TOPIC_ORDER)
+
+    def _insert_el(self, parent: Topic, el: ET.Element, kind: str = "child", index: int | None = None,
+                   before: Topic | None = None, after: Topic | None = None) -> None:
+        cont = self._container_el(parent, kind)
+        siblings = cont.findall(ap("Topic"))
+        kids = list(cont)
+        if before is not None and before.el in siblings:
+            pos = kids.index(before.el)
+        elif after is not None and after.el in siblings:
+            pos = kids.index(after.el) + 1
+        elif index is not None and 0 <= index < len(siblings):
+            pos = kids.index(siblings[index])
+        else:
+            pos = len(kids)
+        cont.insert(pos, el)
+
+    def _detach(self, topic: Topic) -> None:
+        cont = topic.container
+        cont.remove(topic.el)
+        if len(cont) == 0 and topic.parent is not None and cont in list(topic.parent.el):
+            topic.parent.el.remove(cont)
+
+    def insert_topic(self, parent: Topic, text: str = "", kind: str = "child", index: int | None = None,
+                     before: Topic | None = None, after: Topic | None = None) -> Topic:
+        el = self.new_topic_element(text)
+        self._insert_el(parent, el, kind, index, before, after)
+        self.refresh()
+        return self._index[el.get("OId")]
+
+    def add_parent(self, topic: Topic, text: str = "") -> Topic:
+        """Insert a new topic between ``topic`` and its parent."""
+        if topic.is_central:
+            raise ValueError("The central topic cannot get a parent")
+        new_el = self.new_topic_element(text)
+        off = topic.offset
+        cont = topic.container
+        pos = list(cont).index(topic.el)
+        cont.remove(topic.el)
+        cont.insert(pos, new_el)
+        if off is not None:
+            new_el_topic = Topic(self, new_el, None, "child", cont)
+            new_el_topic.set_offset(*off)
+            if topic.kind != "floating":
+                topic.clear_offset()
+        sub = ensure_child(new_el, "SubTopics", TOPIC_ORDER)
+        sub.append(topic.el)
+        self.refresh()
+        return self._index[new_el.get("OId")]
+
+    def move(self, topic: Topic, new_parent: Topic, kind: str = "child", index: int | None = None,
+             before: Topic | None = None, after: Topic | None = None) -> None:
+        if topic.is_central:
+            raise ValueError("The central topic cannot be moved")
+        if new_parent is topic or topic.is_ancestor_of(new_parent):
+            raise ValueError("Cannot move a topic into its own subtree")
+        self._detach(topic)
+        self._insert_el(new_parent, topic.el, kind, index, before, after)
+        if kind == "child" and not new_parent.is_central:
+            Topic(self, topic.el, None, kind, None).clear_offset()
+        self.refresh()
+
+    def delete(self, topics: list[Topic]) -> None:
+        doomed = [t for t in topics if not t.is_central]
+        doomed = [t for t in doomed if not any(o is not t and o.is_ancestor_of(t) for o in doomed)]
+        removed: set = set()
+        for t in doomed:
+            removed.update(x.oid for x in t.iter_subtree())
+            self._detach(t)
+        self._remove_relationships_touching(removed)
+        self.refresh()
+
+    def arrange_main_topics(self, right: list[Topic], left: list[Topic]) -> None:
+        """Reorder main topics: right side top->bottom, then left side bottom->top
+        (MindManager's clockwise order) and store their side in the Offset."""
+        cont = self.root.el.find(ap("SubTopics"))
+        if cont is None:
+            return
+        ordered = right + list(reversed(left))
+        positions = [i for i, e in enumerate(list(cont)) if e.tag == ap("Topic")]
+        for t in ordered:
+            cont.remove(t.el)
+        start = positions[0] if positions else len(cont)
+        for i, t in enumerate(ordered):
+            cont.insert(start + i, t.el)
+        for side, group in ((1, right), (-1, left)):
+            n = len(group)
+            for i, t in enumerate(group):
+                t.set_offset(side * 160.0, (i - (n - 1) / 2) * 70.0)
+        self.refresh()
+
+    def sort_children(self, topic: Topic, key: str = "text", reverse: bool = False) -> None:
+        if len(topic.children) < 2:
+            return
+        cont = topic.children[0].container
+        kids = list(topic.children)
+
+        def sort_key(t: Topic):
+            if key == "priority":
+                return (t.priority or 99, t.text.lower())
+            if key == "progress":
+                return (t.progress if t.progress is not None else -1, t.text.lower())
+            if key == "due":
+                return (t.due_date or "9999", t.text.lower())
+            return t.text.lower()
+
+        ordered = sorted(kids, key=sort_key, reverse=reverse)
+        positions = [list(cont).index(t.el) for t in kids]
+        for t in kids:
+            cont.remove(t.el)
+        for pos, t in zip(sorted(positions), ordered):
+            cont.insert(pos, t.el)
+        self.refresh()
+
+    # ------------------------------------------------------------ relationships
+    def add_relationship(self, source: Topic, target: Topic) -> Relationship:
+        rels = ensure_child(self.map_el, "Relationships", ["OneTopic", "Relationships"])
+        rel = ET.SubElement(rels, ap("Relationship"), {"OId": new_oid()})
+        for idx, t in ((0, source), (1, target)):
+            g = ET.SubElement(rel, ap("ConnectionGroup"), {"Index": str(idx)})
+            c = ET.SubElement(g, ap("Connection"))
+            ET.SubElement(c, ap("ObjectReference"), {"OIdRef": t.oid})
+        self.refresh()
+        return self.relationships[-1]
+
+    def remove_relationship(self, oid: str) -> None:
+        rels = self.map_el.find(ap("Relationships"))
+        if rels is None:
+            return
+        for rel in rels.findall(ap("Relationship")):
+            if rel.get("OId") == oid:
+                rels.remove(rel)
+        if len(rels) == 0:
+            self.map_el.remove(rels)
+        self.refresh()
+
+    def _remove_relationships_touching(self, oids: set) -> None:
+        rels = self.map_el.find(ap("Relationships"))
+        if rels is None:
+            return
+        for rel in list(rels.findall(ap("Relationship"))):
+            r = Relationship(self, rel)
+            if r.source in oids or r.target in oids:
+                rels.remove(rel)
+        if len(rels) == 0:
+            self.map_el.remove(rels)
+
+    # ------------------------------------------------------------ clipboard
+    def export_topics(self, topics: list[Topic]) -> bytes:
+        """Serialise topics (with their subtrees and images) for the clipboard."""
+        wrapper = ET.Element("{%s}Clip" % CLIP_NS)
+        topics = [t for t in topics if not any(o is not t and o.is_ancestor_of(t) for o in topics)]
+        uris: set = set()
+        for t in topics:
+            el = copy.deepcopy(t.el)
+            wrapper.append(el)
+            uris.update((u.text or "").strip() for u in el.iter(cor("Uri")))
+        for uri in sorted(uris):
+            data = self.get_part(uri)
+            if data is not None:
+                part = ET.SubElement(wrapper, "{%s}Part" % CLIP_NS, {"Uri": uri})
+                part.text = base64.b64encode(data).decode("ascii")
+        return ET.tostring(wrapper)
+
+    def import_topics(self, parent: Topic, data: bytes, kind: str = "child", index: int | None = None,
+                      after: Topic | None = None) -> list[str]:
+        wrapper = ET.fromstring(data)
+        for part in wrapper.findall("{%s}Part" % CLIP_NS):
+            uri = part.get("Uri", "")
+            if uri.startswith(MMARCH) and self.get_part(uri) is None:
+                name = uri[len(MMARCH):]
+                self.parts[name] = base64.b64decode(part.text or "")
+                self._added_parts.add(name)
+        new_ids = []
+        anchor = after
+        for el in wrapper.findall(ap("Topic")):
+            for e in el.iter():
+                if e.get("OId"):
+                    e.set("OId", new_oid())
+            if kind == "child" and not parent.is_central:
+                off = el.find(ap("Offset"))
+                if off is not None:
+                    el.remove(off)
+            self._insert_el(parent, el, kind, index, after=anchor)
+            if index is not None:
+                index += 1
+            anchor = Topic(self, el, parent, kind, None) if anchor is not None else None
+            new_ids.append(el.get("OId"))
+        self.refresh()
+        return new_ids
+
+    def insert_outline(self, parent: Topic, nodes: list, kind: str = "child") -> list[str]:
+        """Insert a nested outline ``[(text, notes, [children...]), ...]``."""
+        new_ids = []
+
+        def build(node) -> ET.Element:
+            text, note, kids = node
+            el = self.new_topic_element(text)
+            if note:
+                Topic(self, el, None, "child", None).set_notes(_notes.plain_to_html(note))
+            if kids:
+                sub = ensure_child(el, "SubTopics", TOPIC_ORDER)
+                for k in kids:
+                    sub.append(build(k))
+            return el
+
+        for node in nodes:
+            el = build(node)
+            self._insert_el(parent, el, kind)
+            new_ids.append(el.get("OId"))
+        self.refresh()
+        return new_ids

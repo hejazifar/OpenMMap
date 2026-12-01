@@ -1,0 +1,373 @@
+"""The map canvas: QGraphicsScene that renders a layout and the interactive view."""
+from __future__ import annotations
+
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsPathItem, QGraphicsRectItem,
+                               QGraphicsScene, QGraphicsView, QRubberBand)
+
+from .items import InlineEditor, RelationshipItem, TopicItem, connector_path
+from .layout import LayoutResult, subtree_rect
+from .style import THEMES, DEFAULT_THEME
+
+
+class MapScene(QGraphicsScene):
+    def __init__(self, editor):
+        super().__init__()
+        self.editor = editor
+        self.theme = THEMES[DEFAULT_THEME]
+        self.export_mode = False
+        self.topic_items: dict[str, TopicItem] = {}
+        self.rel_items: dict[str, RelationshipItem] = {}
+        self.inline: InlineEditor | None = None
+        self._ghost: QGraphicsRectItem | None = None
+        self._drop: TopicItem | None = None
+        self._rect: QRectF | None = None
+
+    # ------------------------------------------------------------ build
+    def build(self, result: LayoutResult, theme, selection, current, hits, rel_sel, relationships) -> None:
+        if self.inline is not None:
+            self.inline._done = True
+            self.inline = None
+        self._ghost = None
+        self._drop = None
+        self.topic_items = {}
+        self.rel_items = {}
+        self.clear()
+        self.theme = theme
+        self.setBackgroundBrush(QColor(theme.background))
+
+        for n in result.nodes:
+            if n.topic.has_boundary:
+                r = subtree_rect(n).adjusted(-12, -10, 12, 10)
+                path = QPainterPath()
+                path.addRoundedRect(r, 14, 14)
+                item = QGraphicsPathItem(path)
+                col = QColor(n.style.branch)
+                pen = QPen(col, 1.4, Qt.DashLine)
+                item.setPen(pen)
+                fill = QColor(col)
+                fill.setAlpha(22)
+                item.setBrush(fill)
+                item.setZValue(-3)
+                self.addItem(item)
+
+        for parent, child, kind in result.connectors:
+            item = QGraphicsPathItem(connector_path(parent, child, kind))
+            if kind == "callout":
+                pen = QPen(child.style.border or child.style.branch, 1.2, Qt.DashLine)
+            else:
+                pen = QPen(child.style.branch, 2.6 if child.depth == 1 else 1.5)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            item.setPen(pen)
+            item.setZValue(-1)
+            self.addItem(item)
+
+        sel = set(selection)
+        for n in result.nodes:
+            item = TopicItem(n, self)
+            item.selected = n.oid in sel
+            item.current = n.oid == current
+            item.hit = n.oid in hits
+            self.addItem(item)
+            self.topic_items[n.oid] = item
+
+        rel_color = QColor(theme.relationship)
+        for rel in relationships:
+            a, b = self.topic_items.get(rel.source), self.topic_items.get(rel.target)
+            if a is None or b is None:
+                continue
+            item = RelationshipItem(rel.oid, a.node.rect, b.node.rect, rel_color, rel.oid == rel_sel)
+            self.addItem(item)
+            self.rel_items[rel.oid] = item
+
+        content = self.itemsBoundingRect().adjusted(-600, -400, 600, 400)
+        self._rect = content if self._rect is None else self._rect.united(content)
+        self.setSceneRect(self._rect)
+
+    def reset_rect(self) -> None:
+        self._rect = None
+
+    def content_rect(self) -> QRectF:
+        rect = QRectF()
+        for it in self.items():
+            if it is self._ghost or isinstance(it, InlineEditor):
+                continue
+            rect = rect.united(it.sceneBoundingRect())
+        return rect
+
+    # ------------------------------------------------------------ state updates
+    def update_selection(self, selection, current, rel_sel) -> None:
+        sel = set(selection)
+        for oid, item in self.topic_items.items():
+            s, c = oid in sel, oid == current
+            if s != item.selected or c != item.current:
+                item.selected, item.current = s, c
+                item.update()
+        for oid, item in self.rel_items.items():
+            s = oid == rel_sel
+            if s != item.selected:
+                item.selected = s
+                item.update()
+
+    def set_hits(self, hits) -> None:
+        for oid, item in self.topic_items.items():
+            h = oid in hits
+            if h != item.hit:
+                item.hit = h
+                item.update()
+
+    def set_export_mode(self, on: bool) -> None:
+        self.export_mode = on
+        if self._ghost is not None:
+            self._ghost.setVisible(not on)
+        self.update()
+
+    # ------------------------------------------------------------ drag feedback
+    def show_ghost(self, rect: QRectF) -> None:
+        self.hide_ghost()
+        self._ghost = QGraphicsRectItem(rect)
+        col = QColor(self.theme.selection)
+        self._ghost.setPen(QPen(col, 1.2, Qt.DashLine))
+        fill = QColor(col)
+        fill.setAlpha(40)
+        self._ghost.setBrush(fill)
+        self._ghost.setZValue(60)
+        self.addItem(self._ghost)
+
+    def move_ghost(self, offset: QPointF) -> None:
+        if self._ghost is not None:
+            self._ghost.setPos(offset)
+
+    def hide_ghost(self) -> None:
+        if self._ghost is not None:
+            self.removeItem(self._ghost)
+            self._ghost = None
+
+    def set_drop(self, oid: str | None, zone: str | None) -> None:
+        item = self.topic_items.get(oid) if oid else None
+        if self._drop is not None and (self._drop is not item or self._drop.drop_zone != zone):
+            self._drop.drop_zone = None
+            self._drop.update()
+            self._drop = None
+        if item is not None:
+            item.drop_zone = zone
+            item.update()
+            self._drop = item
+
+
+class MapView(QGraphicsView):
+    MIN_ZOOM, MAX_ZOOM = 0.08, 5.0
+
+    def __init__(self, editor):
+        super().__init__(editor.scene)
+        self.editor = editor
+        self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAcceptDrops(False)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setMouseTracking(True)
+        self._mode: str | None = None
+        self._press_pos = QPoint()
+        self._last = QPoint()
+        self._press_oid: str | None = None
+        self._moved = False
+        self._rubber: QRubberBand | None = None
+
+    # ------------------------------------------------------------ zoom
+    def zoom(self) -> float:
+        return self.transform().m11()
+
+    def set_zoom(self, z: float, around_mouse: bool = False) -> None:
+        z = max(self.MIN_ZOOM, min(self.MAX_ZOOM, z))
+        factor = z / self.zoom()
+        if not around_mouse:
+            self.setTransformationAnchor(QGraphicsView.AnchorViewCenter)
+        self.scale(factor, factor)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.editor.zoomChanged.emit(self.zoom())
+
+    def wheelEvent(self, event) -> None:
+        if event.modifiers() & Qt.ControlModifier:
+            self.set_zoom(self.zoom() * (1.0015 ** event.angleDelta().y()), around_mouse=True)
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    # ------------------------------------------------------------ hit testing
+    def _hit(self, pos: QPoint):
+        for it in self.items(pos):
+            if isinstance(it, (InlineEditor, TopicItem)):
+                if isinstance(it, TopicItem):
+                    local = it.mapFromScene(self.mapToScene(pos))
+                    if not it.shape().contains(local):
+                        continue
+                return it
+        return None
+
+    def _rel_at(self, pos: QPoint):
+        for it in self.items(pos):
+            if isinstance(it, RelationshipItem):
+                return it
+        return None
+
+    # ------------------------------------------------------------ mouse
+    def mousePressEvent(self, event) -> None:
+        ed = self.editor
+        pos = event.position().toPoint()
+        hit = self._hit(pos)
+        if isinstance(hit, InlineEditor):
+            super().mousePressEvent(event)
+            return
+        if ed.inline_active():
+            ed.finish_inline(True)
+            hit = self._hit(pos)
+        self.setFocus()
+        self._moved = False
+        self._press_pos = self._last = pos
+        if event.button() == Qt.MiddleButton:
+            self._mode = "pan"
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+            return
+        if event.button() == Qt.LeftButton:
+            if isinstance(hit, TopicItem):
+                if ed.pending_relationship:
+                    ed.complete_relationship(hit.oid)
+                    return
+                part, detail = hit.part_at(hit.mapFromScene(self.mapToScene(pos)))
+                if part == "toggle":
+                    ed.toggle_collapse([hit.oid])
+                    return
+                mods = event.modifiers()
+                if mods & Qt.ControlModifier:
+                    ed.toggle_in_selection(hit.oid)
+                elif mods & Qt.ShiftModifier:
+                    ed.add_to_selection(hit.oid)
+                elif hit.oid not in ed.selection:
+                    ed.select([hit.oid])
+                else:
+                    ed.set_current(hit.oid)
+                if part == "indicator":
+                    ed.activate_indicator(hit.oid, detail)
+                    return
+                self._mode = "press"
+                self._press_oid = hit.oid
+                return
+            rel = self._rel_at(pos)
+            if rel is not None:
+                ed.select_relationship(rel.rel_oid)
+                return
+            if ed.pending_relationship:
+                ed.cancel_relationship()
+            if event.modifiers() & Qt.ShiftModifier:
+                self._mode = "rubber"
+                self._rubber = QRubberBand(QRubberBand.Rectangle, self.viewport())
+                self._rubber.setGeometry(QRect(pos, QSize()))
+                self._rubber.show()
+            else:
+                self._mode = "pan"
+                self.viewport().setCursor(Qt.ClosedHandCursor)
+            return
+        if event.button() == Qt.RightButton:
+            if isinstance(hit, TopicItem):
+                if hit.oid not in ed.selection:
+                    ed.select([hit.oid])
+            else:
+                rel = self._rel_at(pos)
+                if rel is not None:
+                    ed.select_relationship(rel.rel_oid)
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.position().toPoint()
+        if self._mode == "pan":
+            delta = pos - self._last
+            self._last = pos
+            if (pos - self._press_pos).manhattanLength() > 3:
+                self._moved = True
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            return
+        if self._mode == "press":
+            if (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+                if self.editor.begin_drag(self._press_oid, self.mapToScene(self._press_pos)):
+                    self._mode = "drag"
+                else:
+                    self._mode = None
+        if self._mode == "drag":
+            self.editor.update_drag(self.mapToScene(pos))
+            return
+        if self._mode == "rubber" and self._rubber is not None:
+            self._rubber.setGeometry(QRect(self._press_pos, pos).normalized())
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        mode, self._mode = self._mode, None
+        pos = event.position().toPoint()
+        if mode == "pan":
+            self.viewport().unsetCursor()
+            if not self._moved and event.button() == Qt.LeftButton:
+                self.editor.clear_selection()
+            return
+        if mode == "drag":
+            self.editor.end_drag(self.mapToScene(pos))
+            return
+        if mode == "rubber" and self._rubber is not None:
+            rect = self.mapToScene(self._rubber.geometry()).boundingRect()
+            self._rubber.hide()
+            self._rubber.deleteLater()
+            self._rubber = None
+            oids = [oid for oid, it in self.editor.scene.topic_items.items()
+                    if rect.intersects(it.node.rect)]
+            self.editor.select(list(dict.fromkeys(self.editor.selection + oids)))
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        pos = event.position().toPoint()
+        hit = self._hit(pos)
+        if isinstance(hit, InlineEditor):
+            super().mouseDoubleClickEvent(event)
+            return
+        if event.button() != Qt.LeftButton:
+            return
+        if isinstance(hit, TopicItem):
+            part, _ = hit.part_at(hit.mapFromScene(self.mapToScene(pos)))
+            if part == "topic":
+                self.editor.start_edit(hit.oid)
+            return
+        if self._rel_at(pos) is None:
+            self.editor.add_floating_at(self.mapToScene(pos))
+
+    def contextMenuEvent(self, event) -> None:
+        hit = self._hit(event.pos())
+        if isinstance(hit, InlineEditor):
+            super().contextMenuEvent(event)
+            return
+        if isinstance(hit, TopicItem):
+            kind = "topic"
+        elif self._rel_at(event.pos()) is not None:
+            kind = "relationship"
+        else:
+            kind = "canvas"
+            self.editor.last_context_pos = self.mapToScene(event.pos())
+        self.editor.contextMenuRequested.emit(event.globalPos(), kind)
+
+    # ------------------------------------------------------------ keyboard
+    def keyPressEvent(self, event) -> None:
+        if self.editor.inline_active():
+            super().keyPressEvent(event)
+            return
+        if self.editor.handle_key(event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusNextPrevChild(self, next_: bool) -> bool:
+        return False

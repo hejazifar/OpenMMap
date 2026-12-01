@@ -1,0 +1,240 @@
+import io
+import zipfile
+
+import pytest
+
+from openmmap import MapDocument, MapFormatError
+from openmmap import converters
+from openmmap.ns import AP_NS
+
+SAMPLE = """<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<ap:Map xmlns:ap="http://schemas.mindjet.com/MindManager/Application/2003"
+        xmlns:cor="http://schemas.mindjet.com/MindManager/Core/2003"
+        xmlns:pri="http://schemas.mindjet.com/MindManager/Primitive/2003"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="http://schemas.mindjet.com/MindManager/Application/2003 http://schemas.mindjet.com/MindManager/Application/2003"
+        Gen="0000000000000000">
+  <ap:OneTopic>
+    <ap:Topic OId="CENTRAL==">
+      <ap:SubTopics>
+        <ap:Topic OId="A==">
+          <ap:SubTopics>
+            <ap:Topic OId="A1==">
+              <ap:Text PlainText="Child A1"><ap:Font Bold="true" Color="ffff0000"/></ap:Text>
+              <ap:Task TaskPriority="urn:mindjet:Prio2" TaskPercentage="50"
+                       StartDate="2024-01-02T00:00:00" DueDate="2024-02-03T00:00:00" Resources="Ann, Bob"/>
+            </ap:Topic>
+          </ap:SubTopics>
+          <ap:Text PlainText="Main A"><ap:Font/></ap:Text>
+          <ap:Offset CX="150" CY="-20"/>
+          <ap:NotesGroup>
+            <ap:NotesXhtmlData PreviewPlainText="Hello notes">
+              <xhtml:html xmlns:xhtml="http://www.w3.org/1999/xhtml"><xhtml:p>Hello <xhtml:b>notes</xhtml:b></xhtml:p></xhtml:html>
+            </ap:NotesXhtmlData>
+          </ap:NotesGroup>
+          <ap:Hyperlink Url="https://example.org" Absolute="true"/>
+          <ap:IconsGroup><ap:Icons><ap:Icon xsi:type="ap:StockIcon" IconType="urn:mindjet:SmileyHappy"/></ap:Icons></ap:IconsGroup>
+          <ap:TextLabels><ap:TextLabel TextLabelName="Important"/></ap:TextLabels>
+          <ap:TopicViewGroup ViewIndex="0"><ap:Collapsed Collapsed="true"/><ap:Color FillColor="ff00ff00" LineColor="ff0000ff"/>
+            <ap:SubTopicShape SubTopicShape="urn:mindjet:Oval"/></ap:TopicViewGroup>
+          <ap:SomethingUnknown Keep="me"><ap:Nested/></ap:SomethingUnknown>
+        </ap:Topic>
+        <ap:Topic OId="B==">
+          <ap:Text PlainText="Main B"><ap:Font/></ap:Text>
+          <ap:Offset CX="-150" CY="20"/>
+        </ap:Topic>
+      </ap:SubTopics>
+      <ap:FloatingTopics>
+        <ap:Topic OId="F==">
+          <ap:Text PlainText="Floating"><ap:Font/></ap:Text>
+          <ap:Offset CX="300" CY="200"/>
+        </ap:Topic>
+      </ap:FloatingTopics>
+      <ap:Text PlainText="Central"><ap:Font/></ap:Text>
+    </ap:Topic>
+  </ap:OneTopic>
+  <ap:Relationships>
+    <ap:Relationship OId="R==">
+      <ap:ConnectionGroup Index="0"><ap:Connection><ap:ObjectReference OIdRef="A1=="/></ap:Connection></ap:ConnectionGroup>
+      <ap:ConnectionGroup Index="1"><ap:Connection><ap:ObjectReference OIdRef="B=="/></ap:Connection></ap:ConnectionGroup>
+    </ap:Relationship>
+  </ap:Relationships>
+  <ap:StyleGroup Opaque="yes"/>
+</ap:Map>
+"""
+
+
+def make_mmap(xml: str = SAMPLE, extra=None) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("Document.xml", xml)
+        for name, data in (extra or {}).items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+@pytest.fixture
+def doc():
+    return MapDocument.from_bytes(make_mmap(extra={"bin/img.png": b"PNGDATA", "Preview.png": b"x"}))
+
+
+def test_reads_structure(doc):
+    assert doc.root.text == "Central"
+    assert [t.text for t in doc.root.children] == ["Main A", "Main B"]
+    assert [t.text for t in doc.root.floating] == ["Floating"]
+    a = doc.topic("A==")
+    assert a.collapsed is True
+    assert a.fill_color == "#00ff00" and a.line_color == "#0000ff"
+    assert a.shape == "Oval"
+    assert a.hyperlink == "https://example.org"
+    assert a.icons == ["urn:mindjet:SmileyHappy"]
+    assert a.labels == ["Important"]
+    assert a.has_notes and a.notes_plain == "Hello notes"
+    assert "<b>notes</b>" in a.notes_html
+    a1 = doc.topic("A1==")
+    assert a1.bold is True and a1.text_color == "#ff0000"
+    assert (a1.priority, a1.progress) == (2, 50)
+    assert (a1.start_date, a1.due_date, a1.resources) == ("2024-01-02", "2024-02-03", "Ann, Bob")
+    rel = doc.relationships[0]
+    assert (rel.source, rel.target) == ("A1==", "B==")
+    sides = doc.main_sides()
+    assert sides["A=="] == 1 and sides["B=="] == -1
+
+
+def test_round_trip_preserves_unknown(doc, tmp_path):
+    path = tmp_path / "out.mmap"
+    doc.save(str(path))
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        xml = z.read("Document.xml").decode("utf-8")
+    assert "bin/img.png" in names and "Preview.png" in names
+    assert "SomethingUnknown" in xml and 'Keep="me"' in xml and "StyleGroup" in xml
+    assert 'xsi:type="ap:StockIcon"' in xml
+    assert "xmlns:ap=" in xml and "xmlns:cor=" in xml
+    again = MapDocument.load(str(path))
+    assert again.topic("A==").notes_plain == "Hello notes"
+    assert again.topic("A1==").priority == 2
+
+
+def test_edit_and_reload(doc, tmp_path):
+    a = doc.topic("A==")
+    a.text = "Renamed"
+    a.priority = 1
+    a.progress = 100
+    a.add_icon("urn:mindjet:RedFlag")
+    a.labels = ["Important", "New"]
+    a.set_notes("<p>Line <span style='font-weight:700; -qt-block-indent:0'>one</span></p><p>two</p>")
+    a.collapsed = False
+    a.fill_color = "#123456"
+    a.shape = "Hexagon"
+    a.start_date = "2025-05-06"
+    new = doc.insert_topic(a, "Brand new")
+    doc.add_relationship(new, doc.topic("B=="))
+    path = tmp_path / "edit.mmap"
+    doc.save(str(path))
+    d2 = MapDocument.load(str(path))
+    a2 = d2.topic("A==")
+    assert a2.text == "Renamed" and a2.priority == 1 and a2.progress == 100
+    assert "urn:mindjet:RedFlag" in a2.icons and a2.labels == ["Important", "New"]
+    assert a2.notes_plain == "Line one\ntwo"
+    assert "font-weight:700" in a2.notes_html and "qt-block" not in a2.notes_html
+    assert a2.fill_color == "#123456" and a2.shape == "Hexagon" and not a2.collapsed
+    assert a2.start_date == "2025-05-06"
+    assert [c.text for c in a2.children] == ["Child A1", "Brand new"]
+    assert len(d2.relationships) == 2
+
+
+def test_structure_ops(doc):
+    a, b = doc.topic("A=="), doc.topic("B==")
+    a1 = doc.topic("A1==")
+    doc.move(a1, b)
+    assert [c.text for c in doc.topic("B==").children] == ["Child A1"]
+    assert doc.topic("A==").children == []
+    p = doc.add_parent(doc.topic("A1=="), "Parent")
+    assert doc.topic("A1==").parent.oid == p.oid and p.parent.oid == "B=="
+    with pytest.raises(ValueError):
+        doc.move(doc.topic("B=="), doc.topic("A1=="))
+    doc.delete([doc.topic("B==")])
+    assert doc.topic("A1==") is None
+    assert doc.relationships == []  # relationship to deleted topics removed
+
+
+def test_snapshot_restore(doc):
+    snap = doc.snapshot()
+    doc.topic("A==").text = "Changed"
+    doc.delete([doc.topic("B==")])
+    doc.restore(snap)
+    assert doc.topic("A==").text == "Main A" and doc.topic("B==") is not None
+
+
+def test_clipboard_roundtrip(doc):
+    data = doc.export_topics([doc.topic("A==")])
+    ids = doc.import_topics(doc.topic("B=="), data)
+    copy = doc.topic(ids[0])
+    assert copy.text == "Main A" and copy.oid != "A=="
+    assert copy.children[0].text == "Child A1" and copy.children[0].oid != "A1=="
+    assert copy.offset is None  # offsets are dropped for non-main topics
+
+
+def test_arrange_main(doc):
+    a, b = doc.topic("A=="), doc.topic("B==")
+    doc.arrange_main_topics([doc.topic("B=="), doc.topic("A==")], [])
+    assert [t.text for t in doc.root.children] == ["Main B", "Main A"]
+    assert all(v == 1 for v in doc.main_sides().values())
+
+
+def test_new_and_images(tmp_path):
+    doc = MapDocument.new("Hello")
+    t = doc.insert_topic(doc.root, "Pic")
+    t.set_image(b"\x89PNG....", "png", 40, 30)
+    t.add_attachment("report.txt", b"data")
+    path = tmp_path / "new.mmap"
+    doc.save(str(path), preview_png=b"preview")
+    d2 = MapDocument.load(str(path))
+    t2 = d2.root.children[0]
+    assert d2.get_part(t2.image_uri) == b"\x89PNG...."
+    assert t2.image_size == (40.0, 30.0)
+    name, uri = t2.attachments[0]
+    assert name == "report.txt" and d2.get_part(uri) == b"data"
+    # removed images are pruned from the archive on save
+    t2.remove_image()
+    d2._added_parts.add(t2.doc.parts and next(n for n in d2.parts if n.endswith(".png")))
+    d2.save(str(path))
+    with zipfile.ZipFile(path) as z:
+        assert not any(n.endswith(".png") and n.startswith("bin/") for n in z.namelist())
+
+
+def test_rejects_non_maps(tmp_path):
+    with pytest.raises(MapFormatError):
+        MapDocument.from_bytes(b"<html/>")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("other.txt", "x")
+    with pytest.raises(MapFormatError):
+        MapDocument.from_bytes(buf.getvalue())
+
+
+def test_converters(doc):
+    md = converters.to_markdown(doc)
+    assert "## [Main A](https://example.org)" in md and "Child A1" in md
+    assert "<outline text=\"Main A\"" in converters.to_opml(doc)
+    fm = converters.to_freemind(doc)
+    assert 'POSITION="left"' in fm and "arrowlink" in fm
+    assert "<details" in converters.to_html(doc)
+    outline = "# Root\n- one\n  - one.a\n  > a note\n- two\n"
+    d = converters.from_outline_text(outline)
+    assert d.root.text == "Root"
+    assert [t.text for t in d.root.children] == ["one", "two"]
+    assert d.root.children[0].children[0].text == "one.a"
+    assert d.root.children[0].children[0].notes_plain == "a note"
+
+
+def test_freemind_roundtrip(doc, tmp_path):
+    p = tmp_path / "m.mm"
+    p.write_text(converters.to_freemind(doc), encoding="utf-8")
+    d = converters.from_freemind(str(p))
+    assert d.root.text == "Central"
+    # FreeMind has no floating topics, so they come back as ordinary children
+    assert {t.text for t in d.root.children} == {"Main A", "Main B", "Floating"}
+    assert d.main_sides()[next(t.oid for t in d.root.children if t.text == "Main B")] == -1
+    assert len(d.relationships) == 1
