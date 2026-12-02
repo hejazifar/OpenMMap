@@ -399,6 +399,14 @@ class MapEditor(QWidget):
                 oid = self.doc.insert_topic(parent, text).oid
         self._finish_insert(oid)
 
+    def add_subtopic_to(self, oid: str) -> None:
+        """Add a subtopic under a specific topic (used by the hover + button)."""
+        if self.doc.topic(oid) is None:
+            return
+        self.finish_inline(True)
+        self.select([oid])
+        self.add_subtopic()
+
     def add_sibling(self, below: bool = True) -> None:
         t = self.current_topic()
         if t is None or t.is_central or t.oid == self.focus_root:

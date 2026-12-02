@@ -32,6 +32,7 @@ You can also install it as a package with `pip install .`, which adds an `openmm
 
 **Maps and topics**
 - Central, main and sub topics, floating topics and callouts, each with any number of levels
+- Hover over any topic and click the blue **+** to add a subtopic under it
 - Relationships (curved arrows between any two topics) and boundaries around branches
 - Collapse and expand, with a child count on collapsed topics; show 1–5 levels; expand or collapse all;
   show a single branch on its own

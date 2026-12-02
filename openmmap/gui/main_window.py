@@ -29,6 +29,7 @@ SHORTCUTS_HTML = """
 <tr><td><b>Enter</b></td><td>New topic after the selected one</td></tr>
 <tr><td><b>Shift+Enter</b></td><td>New topic before</td></tr>
 <tr><td><b>Insert / Tab</b></td><td>New subtopic</td></tr>
+<tr><td><b>Hover + click the blue +</b></td><td>New subtopic under the hovered topic</td></tr>
 <tr><td><b>Ctrl+Shift+Insert</b></td><td>New parent topic</td></tr>
 <tr><td><b>Ctrl+Shift+Enter</b></td><td>New callout</td></tr>
 <tr><td><b>Double-click canvas</b></td><td>New floating topic</td></tr>

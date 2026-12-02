@@ -171,6 +171,59 @@ def test_keyboard(app, sample_path):
     assert ed.doc.topic(ed.current).parent.text == "X"
 
 
+def _mouse(view, kind, scene_pos, buttons):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QMouseEvent
+    pos = QPointF(view.mapFromScene(scene_pos))
+    button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
+    ev = QMouseEvent(kind, pos, QPointF(view.mapToGlobal(pos.toPoint())), button, buttons, Qt.NoModifier)
+    QApplication.sendEvent(view.viewport(), ev)
+    QApplication.processEvents()
+
+
+def _click_plus(ed, oid, double=False):
+    from PySide6.QtCore import QEvent
+    item = ed.scene.topic_items[oid]
+    assert not item.plus_visible()
+    _mouse(ed.view, QEvent.MouseMove, item.mapToScene(item.node.rect.translated(-item.node.x, -item.node.y).center()),
+           Qt.NoButton)
+    assert item.hover and item.plus_visible(), "hovering a topic shows the + button"
+    plus = item.mapToScene(item.plus_rect().center())
+    _mouse(ed.view, QEvent.MouseMove, plus, Qt.NoButton)
+    assert item.hover and item.plus_hot, "the + stays visible while moving onto it"
+    _mouse(ed.view, QEvent.MouseButtonPress, plus, Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseButtonRelease, plus, Qt.NoButton)
+    if double:
+        _mouse(ed.view, QEvent.MouseButtonDblClick, plus, Qt.LeftButton)
+        _mouse(ed.view, QEvent.MouseButtonRelease, plus, Qt.NoButton)
+
+
+@pytest.mark.parametrize("layout", ["map", "right", "org", "tree"])
+def test_hover_plus_adds_subtopic(app, sample_path, layout):
+    ed = MapEditor(MapDocument.load(sample_path), layout=layout)
+    ed.resize(1600, 1000)
+    ed.show()
+    QApplication.processEvents()
+    doc = ed.doc
+    floating_before = len(doc.root.floating)
+    for text in ("Competitor scan", "Design", doc.root.text):
+        target = next(t for t in doc.all_topics() if t.text == text)
+        oid, n_children = target.oid, len(target.children)
+        ed.center_root() if target.is_central else ed.ensure_visible(oid)
+        QApplication.processEvents()
+        _click_plus(ed, oid, double=(text == "Design"))
+        parent = ed.doc.topic(oid)
+        assert len(parent.children) == n_children + 1, f"+ on {text!r} adds one subtopic"
+        new = ed.doc.topic(ed.current)
+        assert new.parent.oid == oid
+        assert ed.inline_active(), "the new subtopic opens for typing"
+        ed.scene.inline.setPlainText(f"child of {text}")
+        ed.finish_inline(True)
+        assert ed.doc.topic(new.oid).text == f"child of {text}"
+    assert len(ed.doc.root.floating) == floating_before, "double-clicking + must not create a floating topic"
+    ed.close()
+
+
 def test_main_window(app, sample_path, tmp_path):
     win = MainWindow()
     win.open_file(sample_path)

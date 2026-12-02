@@ -13,6 +13,8 @@ from . import icons
 from .layout import TEXT_FLAGS, Node
 
 TOGGLE_R = 6.5
+PLUS_R = 7.5
+PLUS_GAP = 4.0
 
 
 # ============================================================================ shapes
@@ -110,6 +112,7 @@ class TopicItem(QGraphicsItem):
         self.hit = False
         self.drop_zone: str | None = None
         self.hover = False
+        self.plus_hot = False
         self.setPos(node.x, node.y)
         self.setAcceptHoverEvents(True)
         self.setZValue(2)
@@ -127,7 +130,7 @@ class TopicItem(QGraphicsItem):
 
     # ------------------------------------------------------------ geometry
     def boundingRect(self) -> QRectF:
-        return QRectF(-20, -10, self.node.w + 40, self.node.h + 30)
+        return QRectF(-46, -12, self.node.w + 92, self.node.h + 56)
 
     def shape(self) -> QPainterPath:
         path = QPainterPath()
@@ -135,6 +138,10 @@ class TopicItem(QGraphicsItem):
         tr = self.toggle_rect()
         if tr is not None:
             path.addEllipse(tr)
+        if self.plus_visible():
+            # include the button and the gap leading to it, so the hover is not
+            # lost while the pointer travels from the topic to the button
+            path.addRect(self._plus_zone())
         return path
 
     def toggle_rect(self) -> QRectF | None:
@@ -152,8 +159,40 @@ class TopicItem(QGraphicsItem):
             c = QPointF(min(14.0, n.w / 2), n.h + TOGGLE_R + 2)
         return QRectF(c.x() - TOGGLE_R, c.y() - TOGGLE_R, 2 * TOGGLE_R, 2 * TOGGLE_R)
 
+    def plus_visible(self) -> bool:
+        scene = self.map_scene
+        return self.hover and not scene.export_mode and not getattr(scene.editor, "_drag", None)
+
+    def plus_rect(self) -> QRectF:
+        """Round 'add subtopic' button, placed on the side where children grow."""
+        n = self.node
+        tr = self.toggle_rect()
+        d = n.child_dir
+        if d == "right":
+            c = QPointF((tr.right() if tr is not None else n.w) + PLUS_GAP + PLUS_R, n.anchor_y)
+        elif d == "left":
+            c = QPointF((tr.left() if tr is not None else 0) - PLUS_GAP - PLUS_R, n.anchor_y)
+        elif d == "down":
+            c = QPointF(n.w / 2, (tr.bottom() if tr is not None else n.h) + PLUS_GAP + PLUS_R)
+        else:  # tree / list layouts: to the right of the topic
+            c = QPointF(n.w + PLUS_GAP + PLUS_R, n.h / 2)
+        return QRectF(c.x() - PLUS_R, c.y() - PLUS_R, 2 * PLUS_R, 2 * PLUS_R)
+
+    def _plus_zone(self) -> QRectF:
+        pr = self.plus_rect()
+        body = QRectF(0, 0, self.node.w, self.node.h)
+        if pr.left() >= body.right():
+            bridge = QRectF(body.right(), pr.top(), pr.left() - body.right(), pr.height())
+        elif pr.right() <= body.left():
+            bridge = QRectF(pr.right(), pr.top(), body.left() - pr.right(), pr.height())
+        else:
+            bridge = QRectF(pr.left(), body.bottom(), pr.width(), max(0.0, pr.top() - body.bottom()))
+        return bridge.united(pr).adjusted(-2, -2, 2, 2)
+
     def part_at(self, local: QPointF):
-        """Return ('toggle'|'indicator'|'icon'|'topic', detail) for a local point."""
+        """Return ('plus'|'toggle'|'indicator'|'icon'|'topic', detail) for a local point."""
+        if self.plus_visible() and self.plus_rect().adjusted(-3, -3, 3, 3).contains(local):
+            return "plus", None
         tr = self.toggle_rect()
         if tr is not None and tr.adjusted(-3, -3, 3, 3).contains(local):
             return "toggle", None
@@ -167,10 +206,25 @@ class TopicItem(QGraphicsItem):
 
     def hoverEnterEvent(self, event):
         self.hover = True
+        self.setZValue(3)      # keep the + button above neighbouring topics
         self.update()
+
+    def hoverMoveEvent(self, event):
+        part, _ = self.part_at(event.pos())
+        hot = part == "plus"
+        if hot != self.plus_hot:
+            self.plus_hot = hot
+            self.update()
+        if part in ("plus", "toggle"):
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.unsetCursor()
 
     def hoverLeaveEvent(self, event):
         self.hover = False
+        self.plus_hot = False
+        self.setZValue(2)
+        self.unsetCursor()
         self.update()
 
     # ------------------------------------------------------------ painting
@@ -301,6 +355,20 @@ class TopicItem(QGraphicsItem):
             c = tr.center()
             p.drawLine(QPointF(c.x() - 3, c.y()), QPointF(c.x() + 3, c.y()))
             p.drawLine(QPointF(c.x(), c.y() - 3), QPointF(c.x(), c.y() + 3))
+
+        if self.plus_visible():
+            pr = self.plus_rect()
+            accent = QColor(theme.selection)
+            if self.plus_hot:
+                accent = accent.darker(118)
+                pr = pr.adjusted(-1.5, -1.5, 1.5, 1.5)
+            p.setPen(QPen(QColor(theme.background), 1.5))
+            p.setBrush(accent)
+            p.drawEllipse(pr)
+            p.setPen(QPen(QColor("white"), 1.9, Qt.SolidLine, Qt.RoundCap))
+            c, s = pr.center(), pr.width() * 0.26
+            p.drawLine(QPointF(c.x() - s, c.y()), QPointF(c.x() + s, c.y()))
+            p.drawLine(QPointF(c.x(), c.y() - s), QPointF(c.x(), c.y() + s))
 
 
 # ============================================================================ relationship

@@ -176,6 +176,7 @@ class MapView(QGraphicsView):
         self._last = QPoint()
         self._press_oid: str | None = None
         self._moved = False
+        self._suppress_double = False
         self._rubber: QRubberBand | None = None
 
     # ------------------------------------------------------------ zoom
@@ -228,6 +229,7 @@ class MapView(QGraphicsView):
             hit = self._hit(pos)
         self.setFocus()
         self._moved = False
+        self._suppress_double = False
         self._press_pos = self._last = pos
         if event.button() == Qt.MiddleButton:
             self._mode = "pan"
@@ -239,7 +241,12 @@ class MapView(QGraphicsView):
                     ed.complete_relationship(hit.oid)
                     return
                 part, detail = hit.part_at(hit.mapFromScene(self.mapToScene(pos)))
+                if part == "plus":
+                    self._suppress_double = True
+                    ed.add_subtopic_to(hit.oid)
+                    return
                 if part == "toggle":
+                    self._suppress_double = True
                     ed.toggle_collapse([hit.oid])
                     return
                 mods = event.modifiers()
@@ -334,6 +341,10 @@ class MapView(QGraphicsView):
         hit = self._hit(pos)
         if isinstance(hit, InlineEditor):
             super().mouseDoubleClickEvent(event)
+            return
+        if self._suppress_double:
+            # second click of a fast double-click on the + button or the toggle
+            self._suppress_double = False
             return
         if event.button() != Qt.LeftButton:
             return

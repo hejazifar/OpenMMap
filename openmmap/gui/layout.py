@@ -91,7 +91,7 @@ def _fmt_date(iso: str) -> str:
 
 class LayoutEngine:
     H_GAP_MAIN = 60.0
-    H_GAP = 30.0
+    H_GAP = 36.0                    # leaves room for the collapse toggle and the + button
     V_GAP_MAIN = 20.0
     V_GAP = 7.0
     ORG_V_GAP = 40.0
