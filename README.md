@@ -1,7 +1,7 @@
 # OpenMMap
 
 An open-source desktop mind-map editor, written in Python and PySide6, that opens, edits and saves
-**MindManager `.mmap` files**.
+**`.mmap` files**.
 
 ![OpenMMap main window](docs/screenshot.png)
 
