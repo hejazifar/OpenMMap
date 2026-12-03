@@ -1,7 +1,7 @@
 """Visual themes and per-topic style resolution."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from PySide6.QtGui import QColor, QFont
 
@@ -121,8 +121,11 @@ def level_style(theme: Theme, topic, depth: int) -> LevelStyle:
     return theme.sub
 
 
-def resolve_style(theme: Theme, topic, depth: int, branch: QColor) -> TopicStyle:
+def resolve_style(theme: Theme, topic, depth: int, branch: QColor, box_subtopics: bool = False) -> TopicStyle:
     base = level_style(theme, topic, depth)
+    boxed = box_subtopics and base is theme.sub
+    if boxed:   # "subtopics as boxes": a light box instead of the underline
+        base = replace(base, shape="RoundedRectangle", fill="branch", pad_x=9.0, pad_y=5.0, min_width=40.0)
     font = QFont(topic.font_name or theme.font_family)
     font.setPointSizeF(topic.font_size or base.font_size)
     bold = topic.bold
@@ -136,7 +139,10 @@ def resolve_style(theme: Theme, topic, depth: int, branch: QColor) -> TopicStyle
     if topic.fill_color:
         fill = QColor(topic.fill_color)
     elif base.fill == "branch":
-        fill = tint(line, 0.82 if bg.lightness() > 128 else 0.75, bg)
+        if boxed:
+            fill = tint(line, 0.9 if bg.lightness() > 128 else 0.8, bg)
+        else:
+            fill = tint(line, 0.82 if bg.lightness() > 128 else 0.75, bg)
     elif base.fill:
         fill = QColor(base.fill)
     else:

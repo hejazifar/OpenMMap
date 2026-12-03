@@ -17,9 +17,21 @@ LAYOUTS = {
     "tree": "Tree / outline",
 }
 
+CONNECTOR_STYLES = {
+    "curved": "Curved",
+    "angled": "Angled (sharp corners)",
+    "straight": "Straight",
+}
+
 ICON = 16.0
 GAP = 4.0
 IND = 13.0
+TRUNK = 13.0            # distance from a topic's edge to the junction where its branch lines split
+LIST_TRUNK = 8.5        # same, for the vertical spine of list / tree layouts
+IMAGE_MAX = 220.0       # default largest side of an image shown together with text
+IMAGE_LIMIT = 600.0     # upper bound for a stored size of an image shown with text
+PICTURE_MAX = 360.0     # default largest side of a picture-only topic (e.g. a pasted screenshot)
+PICTURE_LIMIT = 1600.0  # upper bound for a stored picture size
 TEXT_FLAGS = int(Qt.TextWordWrap | Qt.AlignHCenter | Qt.AlignVCenter)
 
 
@@ -53,6 +65,7 @@ class Node:
     list_mode: bool = False
     pre: float = 0.0                # space reserved above the topic for callouts
     placed: bool = False            # callout already positioned by its parent's layout
+    image_only: bool = False        # picture without text: drawn as the picture itself, no box
 
     @property
     def oid(self) -> str:
@@ -91,18 +104,19 @@ def _fmt_date(iso: str) -> str:
 
 class LayoutEngine:
     H_GAP_MAIN = 60.0
-    H_GAP = 36.0                    # leaves room for the collapse toggle and the + button
+    H_GAP = 46.0                    # room for the collapse button on the line and the + button
     V_GAP_MAIN = 20.0
-    V_GAP = 7.0
-    ORG_V_GAP = 40.0
+    V_GAP = 8.0
+    ORG_V_GAP = 48.0
     ORG_H_GAP = 18.0
     LIST_INDENT = 24.0
     TREE_INDENT = 36.0
 
-    def __init__(self, theme: Theme, mode: str, image_loader):
+    def __init__(self, theme: Theme, mode: str, image_loader, box_subtopics: bool = False):
         self.theme = theme
         self.mode = mode if mode in LAYOUTS else "map"
         self.image_loader = image_loader
+        self.box_subtopics = box_subtopics
         self.nodes: list[Node] = []
 
     # ------------------------------------------------------------ public
@@ -133,7 +147,7 @@ class LayoutEngine:
 
     # ------------------------------------------------------------ tree building
     def _build(self, topic, depth: int, branch: QColor, parent: Node | None) -> Node:
-        style = resolve_style(self.theme, topic, depth, branch)
+        style = resolve_style(self.theme, topic, depth, branch, self.box_subtopics)
         node = Node(topic=topic, depth=depth, style=style, parent=parent)
         self._measure(node)
         self.nodes.append(node)
@@ -204,40 +218,55 @@ class LayoutEngine:
         img_w = img_h = 0.0
         if t.image_uri:
             pm = self.image_loader(t.image_uri)
-            if pm is not None and not pm.isNull():
-                size = t.image_size
-                if size and size[0] > 1 and size[1] > 1:
-                    img_w, img_h = size
-                else:
-                    img_w, img_h = float(pm.width()), float(pm.height())
-                scale = min(1.0, 220.0 / max(img_w, 1), 220.0 / max(img_h, 1))
-                img_w, img_h = img_w * scale, img_h * scale
-            else:
+            if pm is None or pm.isNull():
                 pm = None
         node.pixmap = pm
+        # A picture without text (e.g. a pasted screenshot) is shown as the picture itself.
+        image_only = pm is not None and not text.strip()
+        node.image_only = image_only
+        if pm is not None:
+            size = t.image_size
+            stored = bool(size and size[0] > 1 and size[1] > 1)
+            img_w, img_h = size if stored else (float(pm.width()), float(pm.height()))
+            if image_only:
+                cap = PICTURE_LIMIT if stored else PICTURE_MAX
+            else:
+                cap = IMAGE_LIMIT if stored else IMAGE_MAX
+            scale = min(1.0, cap / max(img_w, 1), cap / max(img_h, 1))
+            img_w, img_h = img_w * scale, img_h * scale
+
+        pad_x, pad_y = st.pad_x, st.pad_y
+        if image_only:
+            tw = th = 0.0
+            if t.shape is None:          # no box around the picture unless a shape was chosen
+                st.shape, st.fill = "None", None
+                pad_x = pad_y = 0.0
 
         icons_w = len(icons) * ICON + GAP * max(0, len(icons) - 1) + (GAP + 1 if icons else 0)
         inds_w = len(inds) * IND + 2 * max(0, len(inds) - 1) + (GAP + 1 if inds else 0)
-        row_w = icons_w + tw + inds_w
-        row_h = max(th, ICON if icons else 0, IND if inds else 0)
+        has_row = not image_only or bool(icons) or bool(inds)
+        row_w = (icons_w + tw + inds_w) if has_row else 0.0
+        row_h = max(th, ICON if icons else 0, IND if inds else 0) if has_row else 0.0
         content_w = max(row_w, img_w, labels_w, task_w)
-        content_h = (img_h + 4 if pm else 0) + row_h + labels_h + task_h
+        img_gap = 4 if (has_row or label_sizes or task_bits) else 0
+        content_h = (img_h + img_gap if pm else 0) + row_h + labels_h + task_h
 
-        w = content_w + 2 * st.pad_x
-        h = content_h + 2 * st.pad_y
+        w = content_w + 2 * pad_x
+        h = content_h + 2 * pad_y
         if st.shape == "Oval":
             w, h = w * 1.18 + 6, h * 1.25 + 4
         elif st.shape == "Hexagon":
             w += h * 0.55
         elif st.shape == "Capsule":
             w += h * 0.45
-        w = max(w, st.min_width)
+        w = max(w, 16.0 if image_only else st.min_width)
         node.w, node.h = w, h
 
         y = (h - content_h) / 2
+        node.image_rect = None
         if pm:
             node.image_rect = QRectF((w - img_w) / 2, y, img_w, img_h)
-            y += img_h + 4
+            y += img_h + img_gap
         x = (w - row_w) / 2
         node.icons = []
         for kind, value in icons:
@@ -261,6 +290,8 @@ class LayoutEngine:
                 lx += lw + 4
             y += labels_h - 3
         node.task_rect = QRectF((w - task_w) / 2, y, task_w, task_h) if task_bits else None
+        if image_only:   # where the in-place editor opens if text is added later
+            node.text_rect = QRectF(0, h / 2 - 10, w, 20)
 
     # ------------------------------------------------------------ horizontal map
     def _map(self, root: Node, balanced: bool) -> None:

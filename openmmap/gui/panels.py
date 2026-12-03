@@ -8,7 +8,7 @@ from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter,
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDateEdit,
                                QDoubleSpinBox, QFileDialog, QFontComboBox, QFormLayout, QGridLayout,
                                QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-                               QMenu, QPlainTextEdit, QPushButton, QScrollArea, QTextEdit, QToolBar,
+                               QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QTextEdit, QToolBar,
                                QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..model import SHAPES
@@ -441,6 +441,16 @@ class PropertiesPanel(QScrollArea):
         row.addWidget(b1)
         row.addWidget(b2)
         v.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Picture width"))
+        self.img_width = QSpinBox()
+        self.img_width.setRange(16, 1600)
+        self.img_width.setSingleStep(20)
+        self.img_width.setSuffix(" px")
+        self.img_width.setKeyboardTracking(False)
+        self.img_width.valueChanged.connect(self._commit_img_width)
+        row.addWidget(self.img_width, 1)
+        v.addLayout(row)
         self.attach_list = QListWidget()
         self.attach_list.setFixedHeight(70)
         self.attach_list.itemDoubleClicked.connect(self._open_attachment)
@@ -478,7 +488,8 @@ class PropertiesPanel(QScrollArea):
             return
         self._loading = True
         blockers = [QSignalBlocker(w) for w in (self.prio, self.prog, self.start_chk, self.start, self.due_chk,
-                                                self.due, self.shape, self.font_box, self.size_box)]
+                                                self.due, self.shape, self.font_box, self.size_box,
+                                                self.img_width)]
         try:
             if not self.text_edit.hasFocus():
                 self.text_edit.setPlainText(t.text)
@@ -516,6 +527,10 @@ class PropertiesPanel(QScrollArea):
                     b.setChecked({"bold": font.bold(), "italic": font.italic(), "underline": font.underline(),
                                   "strikethrough": font.strikeOut()}[flag])
             self.size_box.setValue(t.font_size or 0)
+            size = self.editor.image_display_size(t) if t.image_uri else None
+            self.img_width.setEnabled(bool(size))
+            if size:
+                self.img_width.setValue(round(size[0]))
             self.attach_list.clear()
             for name, _uri in t.attachments:
                 self.attach_list.addItem(name)
@@ -592,6 +607,14 @@ class PropertiesPanel(QScrollArea):
             value = self.size_box.value() or None
             if t is not None and value != t.font_size:
                 self.editor.set_attr("Font size", "font_size", value)
+
+    def _commit_img_width(self, value: int) -> None:
+        if self._loading or not self.editor:
+            return
+        t = self._topic()
+        cur = self.editor.image_display_size(t) if t is not None and t.image_uri else None
+        if cur and abs(cur[0] - value) >= 1:
+            self.editor.set_image_width(value)
 
     def _insert_image(self) -> None:
         if not self.editor:

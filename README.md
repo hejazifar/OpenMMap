@@ -32,14 +32,21 @@ You can also install it as a package with `pip install .`, which adds an `openmm
 
 **Maps and topics**
 - Central, main and sub topics, floating topics and callouts, each with any number of levels
-- Hover over any topic and click the blue **+** to add a subtopic under it
-- Relationships (curved arrows between any two topics) and boundaries around branches
-- Collapse and expand, with a child count on collapsed topics; show 1–5 levels; expand or collapse all;
-  show a single branch on its own
+- Hover over any topic to get a blue **+** on each side. The new topic lands where you click: toward the
+  subtopics adds a subtopic, toward the parent adds a parent topic, and the other two add a topic
+  before or after it.
+- Relationships: dashed curved arrows between any two topics. Click **Relationship**, then the first
+  topic, then the second; a dashed line follows the pointer while you choose.
+- Boundaries around branches
+- Collapse and expand with the − button that sits on the branch line where it splits (always visible;
+  a collapsed branch shows its child count there); show 1–5 levels; expand or collapse all; show a
+  single branch on its own
+- Picture topics: paste a screenshot (Ctrl+V), drop an image file, or use **Insert → Picture topic** to
+  add a subtopic that is just the picture, with no box. Resize it in the properties panel.
 - Drag and drop to re-parent or reorder topics, move main topics to the other side, or drop on empty
   space to make a floating topic
 - Cut, copy and paste whole branches, including their images, between maps. Pasting an indented text or
-  Markdown outline creates topics; pasting an image adds it to the selected topic.
+  Markdown outline creates topics; Ctrl+Shift+V puts a clipboard image inside the selected topic.
 - Multi-line topic text, edited in place
 - Unlimited open maps in tabs, plus undo and redo
 
@@ -57,6 +64,9 @@ You can also install it as a package with `pip install .`, which adds an `openmm
 - Fill, line and text colours; font family and size; bold, italic, underline, strikethrough
 - Four layouts: balanced mind map, right-only map, org chart, and tree/outline
 - Four display themes: Colorful, Classic, Dark, Monochrome
+- Branch lines curved, angled (right angles with sharp corners) or straight, and an option to draw all
+  subtopics as boxes instead of underlined text (**View** menu; these are display settings and do not
+  change the file)
 
 **Working with files**
 - Opens and saves `.mmap`. Saving also writes a fresh `Preview.png` thumbnail into the file.

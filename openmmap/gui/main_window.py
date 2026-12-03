@@ -15,7 +15,7 @@ from .. import __version__, converters
 from ..model import SHAPES, MapDocument
 from . import icons
 from .editor import MapEditor
-from .layout import LAYOUTS
+from .layout import CONNECTOR_STYLES, LAYOUTS
 from .panels import NotesPanel, OutlinePanel, PropertiesPanel
 from .style import DEFAULT_THEME, THEMES
 
@@ -29,7 +29,9 @@ SHORTCUTS_HTML = """
 <tr><td><b>Enter</b></td><td>New topic after the selected one</td></tr>
 <tr><td><b>Shift+Enter</b></td><td>New topic before</td></tr>
 <tr><td><b>Insert / Tab</b></td><td>New subtopic</td></tr>
-<tr><td><b>Hover + click the blue +</b></td><td>New subtopic under the hovered topic</td></tr>
+<tr><td><b>Hover a topic, click a blue +</b></td><td>New topic on that side: toward the subtopics = subtopic,
+toward the parent = parent topic, across = topic before / after</td></tr>
+<tr><td><b>Click the − / number on a branch</b></td><td>Collapse / expand that branch</td></tr>
 <tr><td><b>Ctrl+Shift+Insert</b></td><td>New parent topic</td></tr>
 <tr><td><b>Ctrl+Shift+Enter</b></td><td>New callout</td></tr>
 <tr><td><b>Double-click canvas</b></td><td>New floating topic</td></tr>
@@ -43,9 +45,12 @@ SHORTCUTS_HTML = """
 <tr><td><b>Ctrl+B / I / U</b></td><td>Bold / italic / underline</td></tr>
 <tr><td><b>Ctrl+K</b></td><td>Hyperlink</td></tr>
 <tr><td><b>Ctrl+T</b></td><td>Edit notes</td></tr>
-<tr><td><b>Ctrl+Shift+R</b></td><td>Relationship (select 2 topics, or pick the target)</td></tr>
+<tr><td><b>Ctrl+Shift+R</b></td><td>Relationship (dashed arrow): click the first topic, then the second
+(or select two topics first)</td></tr>
 <tr><td><b>Ctrl+Shift+B</b></td><td>Boundary</td></tr>
-<tr><td><b>Ctrl+X / C / V</b></td><td>Cut / copy / paste topics (text outlines paste as topics)</td></tr>
+<tr><td><b>Ctrl+X / C / V</b></td><td>Cut / copy / paste topics (text outlines paste as topics;
+a screenshot pastes as a picture topic)</td></tr>
+<tr><td><b>Ctrl+Shift+V</b></td><td>Paste the clipboard image inside the selected topic</td></tr>
 <tr><td><b>Ctrl+F, F3, Shift+F3</b></td><td>Find, next, previous</td></tr>
 <tr><td><b>Ctrl+Wheel, Ctrl+= / Ctrl+-</b></td><td>Zoom; <b>Ctrl+0</b> 100%, <b>Ctrl+Shift+F</b> fit map</td></tr>
 <tr><td><b>Drag background / middle button</b></td><td>Pan; <b>Shift+drag</b> selects with a rectangle</td></tr>
@@ -65,6 +70,10 @@ class MainWindow(QMainWindow):
         self.layout_mode = self.settings.value("layout", "map")
         if self.layout_mode not in LAYOUTS:
             self.layout_mode = "map"
+        self.box_subtopics = self.settings.value("boxSubtopics", False, type=bool)
+        self.connector_style = self.settings.value("connectorStyle", "curved")
+        if self.connector_style not in CONNECTOR_STYLES:
+            self.connector_style = "curved"
         self.setWindowIcon(icons.app_icon())
         self.resize(1360, 860)
 
@@ -170,7 +179,10 @@ class MainWindow(QMainWindow):
         A("redo", "&Redo", E(lambda e: e.redo()), ["Ctrl+Y", "Ctrl+Shift+Z"], icon=self._std(QStyle.SP_ArrowForward))
         A("cut", "Cu&t", E(lambda e: e.cut()), "Ctrl+X", True)
         A("copy", "&Copy", E(lambda e: e.copy()), "Ctrl+C", True)
-        A("paste", "&Paste", E(lambda e: e.paste()), "Ctrl+V", True)
+        A("paste", "&Paste", E(lambda e: e.paste()), "Ctrl+V", True,
+          "Paste topics, a text outline, or a screenshot (becomes a picture topic)")
+        A("paste_into", "Paste image &into topic", E(lambda e: e.paste_image_into_topic()), "Ctrl+Shift+V", True,
+          "Put the clipboard image inside the selected topic, next to its text")
         A("delete", "&Delete", E(lambda e: e.delete_selected()), "Delete", True)
         A("select_all", "Select &all", E(lambda e: e.select_all()), "Ctrl+A", True)
         A("edit_text", "&Edit topic text", E(lambda e: e.start_edit()), "F2", True)
@@ -195,11 +207,17 @@ class MainWindow(QMainWindow):
           "Insert a floating topic (or double-click the canvas)")
         A("callout", "&Callout", E(lambda e: e.add_callout()), ["Ctrl+Shift+Return", "Ctrl+Shift+Enter"], True)
         A("relationship", "&Relationship", E(lambda e: e.start_relationship()), "Ctrl+Shift+R", True,
-          "Connect two topics with a relationship line")
+          "Connect two topics with a dashed relationship arrow: click the first topic, then the second",
+          icon=icons.qicon("relationship"))
         A("boundary", "Bo&undary", E(lambda e: e.toggle_boundary()), "Ctrl+Shift+B", True)
         A("hyperlink", "&Hyperlink…", self.edit_hyperlink, "Ctrl+K", True)
         A("notes", "&Notes", self._focus_notes, "Ctrl+T", True)
-        A("image", "&Image…", self.insert_image)
+        A("image", "&Image in topic…", self.insert_image)
+        A("picture_topic", "Picture &topic…", self.insert_picture_topic, None, False,
+          "Add a subtopic that is just a picture or screenshot (or paste one with Ctrl+V)",
+          icon=icons.qicon("picture"))
+        A("img_larger", "Larger picture", E(lambda e: e.scale_images(1.25)))
+        A("img_smaller", "Smaller picture", E(lambda e: e.scale_images(0.8)))
         A("attachment", "&Attachment…", self.add_attachment)
         A("tags", "Ta&gs…", self.edit_tags)
         # format
@@ -246,6 +264,14 @@ class MainWindow(QMainWindow):
         for name in THEMES:
             a = A(f"theme_{name}", name, lambda _c=False, n=name: self.set_theme(n), checkable=True)
             self.theme_group.addAction(a)
+        self.conn_group = QActionGroup(self)
+        for key, label in CONNECTOR_STYLES.items():
+            a = A(f"conn_{key}", label, lambda _c=False, k=key: self.set_connector_style(k), checkable=True)
+            self.conn_group.addAction(a)
+        self.acts[f"conn_{self.connector_style}"].setChecked(True)
+        A("box_subtopics", "Subtopics as &boxes", lambda on: self.set_box_subtopics(on), checkable=True,
+          tip="Draw every subtopic in a box instead of on a line")
+        self.acts["box_subtopics"].setChecked(self.box_subtopics)
 
     def _build_menus(self) -> None:
         mb = self.menuBar()
@@ -268,7 +294,7 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Edit")
         m.addActions([a["undo"], a["redo"]])
         m.addSeparator()
-        m.addActions([a["cut"], a["copy"], a["paste"], a["delete"], a["select_all"]])
+        m.addActions([a["cut"], a["copy"], a["paste"], a["paste_into"], a["delete"], a["select_all"]])
         m.addSeparator()
         m.addActions([a["edit_text"], a["find"], a["find_next"], a["find_prev"]])
         m.addSeparator()
@@ -281,13 +307,16 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addActions([a["relationship"], a["boundary"]])
         m.addSeparator()
-        m.addActions([a["hyperlink"], a["notes"], a["image"], a["attachment"], a["tags"]])
+        m.addActions([a["picture_topic"], a["image"]])
+        m.addSeparator()
+        m.addActions([a["hyperlink"], a["notes"], a["attachment"], a["tags"]])
 
         m = mb.addMenu("F&ormat")
         m.addActions([a["bold"], a["italic"], a["underline"], a["strike"], a["font"]])
         m.addSeparator()
         m.addActions([a["fill"], a["line"], a["textcolor"]])
         self._shape_menu(m.addMenu("&Shape"))
+        m.addActions([a["img_larger"], a["img_smaller"]])
         m.addSeparator()
         m.addAction(a["clear_format"])
 
@@ -303,6 +332,8 @@ class MainWindow(QMainWindow):
         tm = m.addMenu("&Theme")
         for name in THEMES:
             tm.addAction(a[f"theme_{name}"])
+        self._lines_menu(m.addMenu("Branch &lines"))
+        m.addAction(a["box_subtopics"])
         m.addSeparator()
         m.addActions([a["zoom_in"], a["zoom_out"], a["zoom_100"], a["fit"], a["center"]])
         m.addSeparator()
@@ -324,6 +355,10 @@ class MainWindow(QMainWindow):
         for s in SHAPES:
             label = {"RoundedRectangle": "Rounded rectangle", "None": "No shape", "Line": "Underline"}.get(s, s)
             menu.addAction(label, self._ed(lambda e, v=s: e.set_attr("Shape", "shape", v)))
+
+    def _lines_menu(self, menu: QMenu) -> None:
+        for key in CONNECTOR_STYLES:
+            menu.addAction(self.acts[f"conn_{key}"])
 
     def _priority_menu(self, menu: QMenu) -> None:
         menu.addAction(self.acts["prio_none"])
@@ -352,7 +387,7 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
         tb.addActions([a["undo"], a["redo"]])
         tb.addSeparator()
-        for key in ("subtopic", "topic_after", "floating", "callout", "relationship", "boundary"):
+        for key in ("subtopic", "topic_after", "floating", "callout", "relationship", "boundary", "picture_topic"):
             tb.addAction(a[key])
         tb.addSeparator()
         for key in ("notes", "hyperlink"):
@@ -362,7 +397,8 @@ class MainWindow(QMainWindow):
 
     # ================================================================ editors / tabs
     def _add_editor(self, doc: MapDocument, untitled_name: str | None = None) -> MapEditor:
-        ed = MapEditor(doc, self.theme_name, self.layout_mode)
+        ed = MapEditor(doc, self.theme_name, self.layout_mode,
+                       box_subtopics=self.box_subtopics, connector_style=self.connector_style)
         if untitled_name:
             ed.untitled_name = untitled_name
         for act in self._map_actions:
@@ -395,6 +431,8 @@ class MainWindow(QMainWindow):
         if ed is not None:
             self.acts[f"layout_{ed.layout_mode}"].setChecked(True)
             self.acts[f"theme_{ed.theme.name}"].setChecked(True)
+            self.acts[f"conn_{ed.connector_style}"].setChecked(True)
+            self.acts["box_subtopics"].setChecked(ed.box_subtopics)
             self.zoom_label.setText(f"{round(ed.view.zoom() * 100)}%")
         self._update_title()
         self._update_undo_text()
@@ -624,6 +662,16 @@ class MainWindow(QMainWindow):
         if path:
             ed.insert_image(path)
 
+    def insert_picture_topic(self) -> None:
+        ed = self.editor()
+        if ed is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Picture topic", self.settings.value("lastImageDir", ""),
+                                              "Images (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.svg)")
+        if path:
+            self.settings.setValue("lastImageDir", os.path.dirname(path))
+            ed.insert_picture_topic(path)
+
     def add_attachment(self) -> None:
         ed = self.editor()
         if ed is None or not ed.selection:
@@ -705,6 +753,20 @@ class MainWindow(QMainWindow):
         if ed is not None:
             ed.set_theme(name)
 
+    def set_connector_style(self, style: str) -> None:
+        self.connector_style = style
+        self.settings.setValue("connectorStyle", style)
+        ed = self.editor()
+        if ed is not None:
+            ed.set_connector_style(style)
+
+    def set_box_subtopics(self, on: bool) -> None:
+        self.box_subtopics = bool(on)
+        self.settings.setValue("boxSubtopics", self.box_subtopics)
+        ed = self.editor()
+        if ed is not None:
+            ed.set_box_subtopics(self.box_subtopics)
+
     # ================================================================ context menu
     def _context_menu(self, pos, kind: str) -> None:
         a = self.acts
@@ -712,7 +774,8 @@ class MainWindow(QMainWindow):
         if kind == "topic":
             m.addActions([a["subtopic"], a["topic_after"], a["topic_before"], a["parent"], a["callout"]])
             m.addSeparator()
-            m.addActions([a["edit_text"], a["notes"], a["hyperlink"], a["image"], a["attachment"], a["tags"]])
+            m.addActions([a["edit_text"], a["notes"], a["hyperlink"], a["picture_topic"], a["image"],
+                          a["attachment"], a["tags"]])
             m.addSeparator()
             self._priority_menu(m.addMenu("Priority"))
             self._progress_menu(m.addMenu("Progress"))
@@ -723,8 +786,12 @@ class MainWindow(QMainWindow):
             fm.addActions([a["fill"], a["line"], a["textcolor"]])
             self._shape_menu(fm.addMenu("Shape"))
             fm.addAction(a["clear_format"])
+            ed = self.editor()
+            t = ed.current_topic() if ed else None
+            if t is not None and t.image_uri:
+                fm.addActions([a["img_larger"], a["img_smaller"]])
             m.addSeparator()
-            m.addActions([a["cut"], a["copy"], a["paste"], a["delete"]])
+            m.addActions([a["cut"], a["copy"], a["paste"], a["paste_into"], a["delete"]])
             m.addSeparator()
             m.addActions([a["toggle"], a["expand_branch"], a["focus_branch"], a["boundary"], a["relationship"]])
             s = m.addMenu("Sort subtopics")
@@ -739,9 +806,13 @@ class MainWindow(QMainWindow):
             m.addActions([a["fit"], a["center"], a["expand_all"], a["collapse_all"]])
             if ed is not None and ed.focus_root:
                 m.addAction(a["whole_map"])
+            m.addSeparator()
+            m.addAction(a["relationship"])
             lm = m.addMenu("Layout")
             for key in LAYOUTS:
                 lm.addAction(a[f"layout_{key}"])
+            self._lines_menu(m.addMenu("Branch lines"))
+            m.addAction(a["box_subtopics"])
         m.exec(pos)
 
     # ================================================================ drag & drop files
@@ -755,8 +826,8 @@ class MainWindow(QMainWindow):
             if not path:
                 continue
             ext = os.path.splitext(path)[1].lower()
-            if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp") and self.editor() and self.editor().selection:
-                self.editor().insert_image(path)
+            if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp") and self.editor():
+                self.editor().insert_picture_topic(path)   # an image file becomes a picture topic
             else:
                 self.open_file(path)
         event.acceptProposedAction()

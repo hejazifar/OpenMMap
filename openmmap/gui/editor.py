@@ -16,7 +16,7 @@ from ..model import MapDocument, assign_sides
 from .canvas import MapScene, MapView
 from .icons import icon_group
 from .items import InlineEditor
-from .layout import LAYOUTS, LayoutEngine
+from .layout import CONNECTOR_STYLES, LAYOUTS, PICTURE_LIMIT, PICTURE_MAX, LayoutEngine
 from .style import DEFAULT_THEME, THEMES
 
 MIME_TOPICS = "application/x-openmmap-topics"
@@ -138,8 +138,10 @@ class MapEditor(QWidget):
     notesRequested = Signal()
 
     _untitled = 0
+    PICK_SOURCE = "*"     # pending_relationship value while waiting for the first topic
 
-    def __init__(self, doc: MapDocument, theme: str = DEFAULT_THEME, layout: str = "map", parent=None):
+    def __init__(self, doc: MapDocument, theme: str = DEFAULT_THEME, layout: str = "map", parent=None,
+                 box_subtopics: bool = False, connector_style: str = "curved"):
         super().__init__(parent)
         self.doc = doc
         if doc.path is None:
@@ -148,6 +150,8 @@ class MapEditor(QWidget):
         self.history = History()
         self.theme = THEMES.get(theme, THEMES[DEFAULT_THEME])
         self.layout_mode = layout if layout in LAYOUTS else "map"
+        self.box_subtopics = bool(box_subtopics)
+        self.connector_style = connector_style if connector_style in CONNECTOR_STYLES else "curved"
         self.selection: list[str] = []
         self.current: str | None = None
         self.selected_rel: str | None = None
@@ -199,7 +203,7 @@ class MapEditor(QWidget):
     def rebuild(self) -> None:
         if self.focus_root and self.doc.topic(self.focus_root) is None:
             self.focus_root = None
-        engine = LayoutEngine(self.theme, self.layout_mode, self._load_image)
+        engine = LayoutEngine(self.theme, self.layout_mode, self._load_image, self.box_subtopics)
         self.layout = engine.run(self.doc, self.focus_root)
         visible = self.layout.by_oid
         self.selection = [o for o in self.selection if o in visible]
@@ -207,8 +211,10 @@ class MapEditor(QWidget):
             self.current = self.selection[-1] if self.selection else None
         if self.selected_rel and self.doc.relationship(self.selected_rel) is None:
             self.selected_rel = None
+        if self.pending_relationship not in (None, self.PICK_SOURCE) and self.pending_relationship not in visible:
+            self.cancel_relationship()
         self.scene.build(self.layout, self.theme, self.selection, self.current, set(self.hits),
-                         self.selected_rel, self.doc.relationships)
+                         self.selected_rel, self.doc.relationships, self.connector_style)
 
     @contextmanager
     def change(self, label: str):
@@ -359,15 +365,18 @@ class MapEditor(QWidget):
     def _balanced_map(self) -> bool:
         return self.layout_mode == "map" and not self.focus_root
 
-    def _add_main_topic(self, ref=None, below: bool = True) -> str:
+    def _add_main_topic(self, ref=None, below: bool = True, side: int | None = None,
+                        at_top: bool = False, text: str = "Main Topic") -> str:
+        """Insert a main topic in the balanced map: next to ``ref``, or at the top or
+        bottom of ``side`` (default: the side with fewer main topics)."""
         root = self.doc.root
         sides = assign_sides(root.children)
-        if ref is None:
+        if ref is not None:
+            side = sides.get(ref.oid, 1)
+        elif side is None:
             r = sum(1 for v in sides.values() if v > 0)
             side = 1 if r <= len(sides) - r else -1
-        else:
-            side = sides.get(ref.oid, 1)
-        new = self.doc.insert_topic(root, "Main Topic")
+        new = self.doc.insert_topic(root, text)
         new_oid = new.oid
         sides[new_oid] = side
         right, left = self._visual_main_lists(sides)
@@ -375,37 +384,73 @@ class MapEditor(QWidget):
         group[:] = [t for t in group if t.oid != new_oid]
         new = self.doc.topic(new_oid)
         if ref is None:
-            group.append(new)
+            group.insert(0 if at_top else len(group), new)
         else:
             idx = next((i for i, t in enumerate(group) if t.oid == ref.oid), len(group) - 1)
             group.insert(idx + 1 if below else idx, new)
         self.doc.arrange_main_topics(right, left)
         return new_oid
 
+    def _new_child(self, parent, first: bool = False, text: str | None = None) -> str:
+        """Create a subtopic of ``parent`` (inside an open change()) and return its id."""
+        if parent.collapsed:
+            parent.collapsed = False
+        if parent.is_central and self._balanced_map():
+            return self._add_main_topic(at_top=first, text=text if text is not None else "Main Topic")
+        if text is None:
+            text = "Main Topic" if parent.is_central else "Subtopic"
+        return self.doc.insert_topic(parent, text, index=0 if first else None).oid
+
     def _finish_insert(self, oid: str) -> None:
         self.select([oid])
         self.ensure_visible(oid)
         self.start_edit(oid, select_all=True)
 
-    def add_subtopic(self) -> None:
+    def add_subtopic(self, first: bool = False) -> None:
         parent = self.current_topic() or self.doc.topic(self.focus_root) or self.doc.root
         with self.change("Insert subtopic"):
-            if parent.collapsed:
-                parent.collapsed = False
-            if parent.is_central and self._balanced_map():
-                oid = self._add_main_topic()
-            else:
-                text = "Main Topic" if parent.is_central else "Subtopic"
-                oid = self.doc.insert_topic(parent, text).oid
+            oid = self._new_child(parent, first)
         self._finish_insert(oid)
 
     def add_subtopic_to(self, oid: str) -> None:
-        """Add a subtopic under a specific topic (used by the hover + button)."""
+        """Add a subtopic under a specific topic."""
         if self.doc.topic(oid) is None:
             return
         self.finish_inline(True)
         self.select([oid])
         self.add_subtopic()
+
+    def add_main_at(self, where: str) -> None:
+        """Add a main topic around the central topic: 'left', 'right', 'top' or 'bottom'."""
+        if not self._balanced_map():
+            self.select([self.layout.root.oid])
+            self.add_subtopic(first=(where == "top"))
+            return
+        with self.change("Insert topic"):
+            if where in ("left", "right"):
+                oid = self._add_main_topic(side=1 if where == "right" else -1)
+            else:
+                oid = self._add_main_topic(at_top=(where == "top"))
+        self._finish_insert(oid)
+
+    def plus_clicked(self, oid: str, side: str) -> None:
+        """A hover '+' button was clicked: add a topic on that side of ``oid``."""
+        item = self.scene.topic_items.get(oid)
+        action = item.plus_map.get(side) if item is not None else None
+        if action is None or self.doc.topic(oid) is None:
+            return
+        self.finish_inline(True)
+        self.select([oid])
+        if action == "child":
+            self.add_subtopic()
+        elif action == "child_first":
+            self.add_subtopic(first=True)
+        elif action == "parent":
+            self.add_parent()
+        elif action in ("before", "after"):
+            self.add_sibling(below=(action == "after"))
+        elif action.startswith("main_"):
+            self.add_main_at(action[5:])
 
     def add_sibling(self, below: bool = True) -> None:
         t = self.current_topic()
@@ -617,11 +662,7 @@ class MapEditor(QWidget):
             img = QImage(md.imageData())
             if img.isNull():
                 return
-            buf = QBuffer()
-            buf.open(QIODevice.WriteOnly)
-            img.save(buf, "PNG")
-            with self.change("Paste image"):
-                self.doc.topic(target_oid).set_image(bytes(buf.data()), "png", img.width(), img.height())
+            self.add_picture_topic(img, parent_oid=target_oid, label="Paste screenshot")
             return
         elif md.hasText() and md.text().strip():
             nodes = converters.parse_outline_text(md.text())
@@ -633,6 +674,95 @@ class MapEditor(QWidget):
         if ids:
             self.select(ids)
             self.ensure_visible(ids[-1])
+
+    @staticmethod
+    def _image_bytes(img: QImage, path: str | None = None) -> tuple[bytes, str]:
+        """Bytes to store for an image: the original file when it is a common format, else PNG."""
+        if path:
+            ext = os.path.splitext(path)[1].lstrip(".").lower()
+            if ext in ("png", "jpg", "jpeg", "gif", "bmp"):
+                with open(path, "rb") as fh:
+                    return fh.read(), ext
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        img.save(buf, "PNG")
+        return bytes(buf.data()), "png"
+
+    @staticmethod
+    def _fit(w: float, h: float, limit: float) -> tuple[float, float]:
+        s = min(1.0, limit / max(w, h, 1))
+        return w * s, h * s
+
+    def add_picture_topic(self, img: QImage, parent_oid: str | None = None, path: str | None = None,
+                          label: str = "Insert picture topic") -> str | None:
+        """Add a subtopic that is just a picture (a screenshot, say), shown without a box."""
+        if img.isNull():
+            return None
+        parent = self.doc.topic(parent_oid) if parent_oid else None
+        parent = parent or self.current_topic() or self.doc.topic(self.focus_root) or self.doc.root
+        data, ext = self._image_bytes(img, path)
+        w, h = self._fit(img.width(), img.height(), PICTURE_MAX)
+        parent_oid = parent.oid
+        with self.change(label):
+            oid = self._new_child(self.doc.topic(parent_oid), text="")
+            self.doc.topic(oid).set_image(data, ext, w, h)
+        self.select([oid])
+        self.ensure_visible(oid)
+        return oid
+
+    def insert_picture_topic(self, path: str) -> str | None:
+        img = QImage(path)
+        if img.isNull():
+            self.statusMessage.emit("Could not read the image file.")
+            return None
+        return self.add_picture_topic(img, path=path)
+
+    def paste_image_into_topic(self) -> None:
+        """Put the clipboard image inside the selected topic (next to its text)."""
+        md = QApplication.clipboard().mimeData()
+        img = QImage(md.imageData()) if md is not None and md.hasImage() else QImage()
+        if img.isNull():
+            self.statusMessage.emit("The clipboard does not contain an image.")
+            return
+        data, ext = self._image_bytes(img)
+        w, h = self._fit(img.width(), img.height(), 240.0)
+        self._apply("Paste image", lambda t: t.set_image(data, ext, w, h))
+
+    def image_display_size(self, t) -> tuple[float, float] | None:
+        node = self.layout.by_oid.get(t.oid) if self.layout else None
+        if node is not None and node.image_rect is not None:
+            return node.image_rect.width(), node.image_rect.height()
+        return t.image_size
+
+    def set_image_width(self, width: float) -> None:
+        """Resize the images of the selected topics to ``width`` (keeping proportions)."""
+        topics = [t for t in self.selected_topics() if t.image_uri]
+        sizes = {}
+        for t in topics:
+            cur = self.image_display_size(t)
+            pm = self._load_image(t.image_uri)
+            if cur and cur[0] > 0:
+                ratio = cur[1] / cur[0]
+            elif pm is not None and pm.width() > 0:
+                ratio = pm.height() / pm.width()
+            else:
+                continue
+            sizes[t.oid] = (float(width), float(width) * ratio)
+        if sizes:
+            self._apply("Image size", lambda t: t.set_image_size(*sizes[t.oid]),
+                        [t for t in topics if t.oid in sizes])
+
+    def scale_images(self, factor: float) -> None:
+        """Make the images of the selected topics larger (factor > 1) or smaller."""
+        sizes = {}
+        for t in self.selected_topics():
+            s = self.image_display_size(t) if t.image_uri else None
+            if s and s[0] > 0:
+                w = min(PICTURE_LIMIT, max(16.0, s[0] * factor))
+                sizes[t.oid] = (w, w * s[1] / s[0])
+        if sizes:
+            self._apply("Image size", lambda t: t.set_image_size(*sizes[t.oid]),
+                        [self.doc.topic(o) for o in sizes])
 
     # ================================================================ formatting & properties
     def _apply(self, label: str, fn, topics=None) -> None:
@@ -790,28 +920,49 @@ class MapEditor(QWidget):
 
     # ================================================================ relationships
     def start_relationship(self) -> None:
+        """Draw a relationship (dashed arrow). With two topics selected they are
+        connected at once; with one, the next clicked topic is the target; with
+        none, click the source topic and then the target."""
+        self.finish_inline(True)
         sel = self.selected_topics()
         if len(sel) >= 2:
             a, b = sel[-2].oid, sel[-1].oid
             with self.change("Insert relationship"):
                 self.doc.add_relationship(self.doc.topic(a), self.doc.topic(b))
+            self.select_relationship(self.doc.relationships[-1].oid)
             return
+        self.view.viewport().setCursor(Qt.CrossCursor)
         if len(sel) == 1:
             self.pending_relationship = sel[0].oid
-            self.view.viewport().setCursor(Qt.CrossCursor)
-            self.statusMessage.emit("Click the topic to connect to (Esc cancels).")
+            self.statusMessage.emit("Relationship: click the topic to connect to (Esc cancels).")
+            self.view.update_rel_preview()
+        else:
+            self.pending_relationship = self.PICK_SOURCE
+            self.statusMessage.emit("Relationship: click the topic to start from (Esc cancels).")
+        self.scene.update()
 
     def complete_relationship(self, oid: str) -> None:
-        src, self.pending_relationship = self.pending_relationship, None
-        self.view.viewport().unsetCursor()
-        if src and src != oid and self.doc.topic(src) and self.doc.topic(oid):
+        if self.pending_relationship == self.PICK_SOURCE:
+            if self.doc.topic(oid) is not None:
+                self.pending_relationship = oid
+                self.select([oid])
+                self.statusMessage.emit("Relationship: now click the topic to connect to (Esc cancels).")
+            return
+        src = self.pending_relationship
+        if src == oid:   # clicked the source again: keep waiting for a target
+            return
+        self.cancel_relationship()
+        if src and self.doc.topic(src) and self.doc.topic(oid):
             with self.change("Insert relationship"):
                 self.doc.add_relationship(self.doc.topic(src), self.doc.topic(oid))
-        self.statusMessage.emit("")
+            self.select_relationship(self.doc.relationships[-1].oid)
+            self.statusMessage.emit("Relationship added. Select it and press Delete to remove it.")
 
     def cancel_relationship(self) -> None:
         self.pending_relationship = None
         self.view.viewport().unsetCursor()
+        self.scene.hide_rel_preview()
+        self.scene.update()
         self.statusMessage.emit("")
 
     # ================================================================ drag & drop
@@ -1046,7 +1197,7 @@ class MapEditor(QWidget):
     def handle_key(self, event) -> bool:
         key, mods = event.key(), event.modifiers()
         if key == Qt.Key_Escape:
-            if self.pending_relationship:
+            if self.pending_relationship is not None:
                 self.cancel_relationship()
             elif self.find_bar.isVisible():
                 self.find_bar.close_bar()
@@ -1083,6 +1234,18 @@ class MapEditor(QWidget):
     def set_theme(self, name: str) -> None:
         if name in THEMES:
             self.theme = THEMES[name]
+            self.rebuild()
+
+    def set_box_subtopics(self, on: bool) -> None:
+        """Draw subtopics as boxes instead of underlined text (display option)."""
+        if bool(on) != self.box_subtopics:
+            self.box_subtopics = bool(on)
+            self.rebuild()
+
+    def set_connector_style(self, style: str) -> None:
+        """Branch lines: 'curved', 'angled' (sharp corners) or 'straight' (display option)."""
+        if style in CONNECTOR_STYLES and style != self.connector_style:
+            self.connector_style = style
             self.rebuild()
 
     def focus_branch(self) -> None:

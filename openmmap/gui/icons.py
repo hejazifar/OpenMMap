@@ -371,6 +371,40 @@ def paint_indicator(p: QPainter, r: QRectF, kind: str, color: QColor) -> None:
     p.restore()
 
 
+def _relationship_glyph(p: QPainter, r: QRectF) -> None:
+    """Dashed curved arrow (toolbar icon for relationships)."""
+    col = QColor("#6d5bd0")
+    pen = QPen(col, 1.6, Qt.DashLine, Qt.FlatCap)
+    pen.setDashPattern([2.2, 1.6])
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    a = QPointF(r.left() + 1, r.bottom() - 2)
+    b = QPointF(r.right() - 2, r.top() + 3)
+    path = QPainterPath(a)
+    path.cubicTo(QPointF(r.left() + 1, r.top() + 4), QPointF(r.center().x(), r.top()), b)
+    p.drawPath(path)
+    p.setPen(Qt.NoPen)
+    p.setBrush(col)
+    p.drawPolygon(QPolygonF([b, QPointF(b.x() - 6, b.y() - 2.5), QPointF(b.x() - 3.5, b.y() + 4)]))
+
+
+def _picture_glyph(p: QPainter, r: QRectF) -> None:
+    """Framed landscape (toolbar icon for picture topics)."""
+    box = r.adjusted(1, 3, -1, -2)
+    p.setPen(QPen(QColor("#4b5563"), 1.3))
+    p.setBrush(QColor("#eef4fb"))
+    p.drawRoundedRect(box, 2, 2)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#4fa56a"))
+    p.drawPolygon(QPolygonF([QPointF(box.left() + 1.5, box.bottom() - 1), QPointF(box.left() + box.width() * 0.4, box.top() + box.height() * 0.4),
+                             QPointF(box.left() + box.width() * 0.65, box.bottom() - 1)]))
+    p.setBrush(QColor("#2e98c7"))
+    p.drawPolygon(QPolygonF([QPointF(box.left() + box.width() * 0.45, box.bottom() - 1), QPointF(box.left() + box.width() * 0.7, box.top() + box.height() * 0.55),
+                             QPointF(box.right() - 1.5, box.bottom() - 1)]))
+    p.setBrush(QColor("#ee9a3a"))
+    p.drawEllipse(QPointF(box.right() - 3.5, box.top() + 3.5), 1.8, 1.8)
+
+
 def icon_pixmap(kind: str, value=None, size: int = 18) -> QPixmap:
     pm = QPixmap(size * 2, size * 2)
     pm.setDevicePixelRatio(2.0)
@@ -384,6 +418,10 @@ def icon_pixmap(kind: str, value=None, size: int = 18) -> QPixmap:
         paint_progress(p, r, int(value))
     elif kind == "icon":
         paint_icon(p, r, value)
+    elif kind == "relationship":
+        _relationship_glyph(p, r)
+    elif kind == "picture":
+        _picture_glyph(p, r)
     else:
         paint_indicator(p, r, kind, QColor("#4b5563"))
     p.end()

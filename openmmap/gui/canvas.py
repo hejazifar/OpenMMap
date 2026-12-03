@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QBrush, QColor, QCursor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsPathItem, QGraphicsRectItem,
                                QGraphicsScene, QGraphicsView, QRubberBand)
 
-from .items import InlineEditor, RelationshipItem, TopicItem, connector_path
+from .items import (InlineEditor, RelationshipItem, RelationshipPreview, TopicItem, connector_path,
+                    plus_actions)
 from .layout import LayoutResult, subtree_rect
 from .style import THEMES, DEFAULT_THEME
 
@@ -22,15 +23,18 @@ class MapScene(QGraphicsScene):
         self.inline: InlineEditor | None = None
         self._ghost: QGraphicsRectItem | None = None
         self._drop: TopicItem | None = None
+        self._rel_preview: RelationshipPreview | None = None
         self._rect: QRectF | None = None
 
     # ------------------------------------------------------------ build
-    def build(self, result: LayoutResult, theme, selection, current, hits, rel_sel, relationships) -> None:
+    def build(self, result: LayoutResult, theme, selection, current, hits, rel_sel, relationships,
+              connector_style: str = "curved") -> None:
         if self.inline is not None:
             self.inline._done = True
             self.inline = None
         self._ghost = None
         self._drop = None
+        self._rel_preview = None
         self.topic_items = {}
         self.rel_items = {}
         self.clear()
@@ -53,20 +57,21 @@ class MapScene(QGraphicsScene):
                 self.addItem(item)
 
         for parent, child, kind in result.connectors:
-            item = QGraphicsPathItem(connector_path(parent, child, kind))
+            item = QGraphicsPathItem(connector_path(parent, child, kind, connector_style))
             if kind == "callout":
                 pen = QPen(child.style.border or child.style.branch, 1.2, Qt.DashLine)
             else:
                 pen = QPen(child.style.branch, 2.6 if child.depth == 1 else 1.5)
             pen.setCapStyle(Qt.RoundCap)
-            pen.setJoinStyle(Qt.RoundJoin)
+            pen.setJoinStyle(Qt.MiterJoin if connector_style == "angled" else Qt.RoundJoin)
             item.setPen(pen)
             item.setZValue(-1)
             self.addItem(item)
 
         sel = set(selection)
+        balanced = result.mode == "map" and result.root.topic.is_central
         for n in result.nodes:
-            item = TopicItem(n, self)
+            item = TopicItem(n, self, plus_actions(n, result.mode, balanced))
             item.selected = n.oid in sel
             item.current = n.oid == current
             item.hit = n.oid in hits
@@ -92,7 +97,7 @@ class MapScene(QGraphicsScene):
     def content_rect(self) -> QRectF:
         rect = QRectF()
         for it in self.items():
-            if it is self._ghost or isinstance(it, InlineEditor):
+            if it is self._ghost or it is self._rel_preview or isinstance(it, InlineEditor):
                 continue
             rect = rect.united(it.sceneBoundingRect())
         return rect
@@ -144,6 +149,23 @@ class MapScene(QGraphicsScene):
         if self._ghost is not None:
             self.removeItem(self._ghost)
             self._ghost = None
+
+    # ------------------------------------------------------------ relationship preview
+    def show_rel_preview(self, src_oid: str, pos: QPointF, target_oid: str | None = None) -> None:
+        src = self.topic_items.get(src_oid)
+        if src is None:
+            self.hide_rel_preview()
+            return
+        if self._rel_preview is None:
+            self._rel_preview = RelationshipPreview(QColor(self.theme.relationship))
+            self.addItem(self._rel_preview)
+        dst = self.topic_items.get(target_oid) if target_oid and target_oid != src_oid else None
+        self._rel_preview.update_line(src.node.rect, pos, dst.node.rect if dst is not None else None)
+
+    def hide_rel_preview(self) -> None:
+        if self._rel_preview is not None:
+            self.removeItem(self._rel_preview)
+            self._rel_preview = None
 
     def set_drop(self, oid: str | None, zone: str | None) -> None:
         item = self.topic_items.get(oid) if oid else None
@@ -243,7 +265,7 @@ class MapView(QGraphicsView):
                 part, detail = hit.part_at(hit.mapFromScene(self.mapToScene(pos)))
                 if part == "plus":
                     self._suppress_double = True
-                    ed.add_subtopic_to(hit.oid)
+                    ed.plus_clicked(hit.oid, detail)
                     return
                 if part == "toggle":
                     self._suppress_double = True
@@ -312,7 +334,23 @@ class MapView(QGraphicsView):
         if self._mode == "rubber" and self._rubber is not None:
             self._rubber.setGeometry(QRect(self._press_pos, pos).normalized())
             return
+        self.update_rel_preview(pos)
         super().mouseMoveEvent(event)
+
+    def update_rel_preview(self, pos: QPoint | None = None) -> None:
+        """While a relationship is being drawn, run a dashed line from its source to the pointer."""
+        ed = self.editor
+        src = ed.pending_relationship
+        if not src or src == ed.PICK_SOURCE:
+            ed.scene.hide_rel_preview()
+            return
+        if pos is None:
+            pos = self.viewport().mapFromGlobal(QCursor.pos())
+            if not self.viewport().rect().contains(pos):
+                return
+        hit = self._hit(pos)
+        target = hit.oid if isinstance(hit, TopicItem) else None
+        ed.scene.show_rel_preview(src, self.mapToScene(pos), target)
 
     def mouseReleaseEvent(self, event) -> None:
         mode, self._mode = self._mode, None

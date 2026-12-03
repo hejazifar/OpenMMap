@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QPointF, Qt  # noqa: E402
-from PySide6.QtGui import QKeyEvent  # noqa: E402
+from PySide6.QtGui import QColor, QKeyEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from openmmap import MapDocument  # noqa: E402
@@ -106,6 +106,8 @@ def test_editor_commands(app, sample_path, tmp_path):
     assert not ed.doc.topic(mains[0]).collapsed
     ed.select([mains[0], mains[1]])
     ed.start_relationship()
+    assert ed.selected_rel == ed.doc.relationships[-1].oid
+    ed.select([mains[0], mains[1]])
     ed.toggle_boundary()
 
     # drag & drop: subtopic onto another main topic, then onto empty canvas (floating)
@@ -221,6 +223,231 @@ def test_hover_plus_adds_subtopic(app, sample_path, layout):
         ed.finish_inline(True)
         assert ed.doc.topic(new.oid).text == f"child of {text}"
     assert len(ed.doc.root.floating) == floating_before, "double-clicking + must not create a floating topic"
+    ed.close()
+
+
+def _open(layout="map", **kw):
+    ed = MapEditor(MapDocument.load(SAMPLE), layout=layout, **kw)
+    ed.resize(1600, 1000)
+    ed.show()
+    QApplication.processEvents()
+    return ed
+
+
+def _find(doc, text):
+    return next(t for t in doc.all_topics() if t.text == text)
+
+
+def _hover_click(ed, oid, side):
+    from PySide6.QtCore import QEvent
+    ed.ensure_visible(oid)
+    QApplication.processEvents()
+    item = ed.scene.topic_items[oid]
+    _mouse(ed.view, QEvent.MouseMove, item.mapToScene(QPointF(item.node.w / 2, item.node.h / 2)), Qt.NoButton)
+    assert item.plus_visible(), "hovering shows the + buttons"
+    pos = item.mapToScene(item.plus_rect(side).center())
+    _mouse(ed.view, QEvent.MouseMove, pos, Qt.NoButton)
+    assert item.plus_hot == side
+    _mouse(ed.view, QEvent.MouseButtonPress, pos, Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseButtonRelease, pos, Qt.NoButton)
+    assert ed.inline_active()
+    ed.finish_inline(False)
+    return ed.doc.topic(ed.current)
+
+
+def test_plus_on_four_sides_map(app, sample_path):
+    ed = _open("map")
+    doc = ed.doc
+    t = _find(doc, "Prototype")                    # right-side subtopic of "Design"
+    parent_oid, idx = t.parent.oid, t.index_in_parent()
+    item = ed.scene.topic_items[t.oid]
+    assert set(item.plus_sides()) == {"top", "right", "bottom", "left"}
+    r = item.plus_rect("right")
+    assert r.left() > item.node.w and item.plus_rect("left").right() < 0
+    assert item.plus_rect("top").bottom() < item.node.h / 2 < item.plus_rect("bottom").top()
+
+    new = _hover_click(ed, t.oid, "top")           # sibling above
+    assert new.parent.oid == parent_oid and new.index_in_parent() == idx
+    new = _hover_click(ed, t.oid, "bottom")        # sibling below
+    assert new.parent.oid == parent_oid and new.index_in_parent() == doc.topic(t.oid).index_in_parent() + 1
+    new = _hover_click(ed, t.oid, "right")         # subtopic
+    assert new.parent.oid == t.oid
+    new = _hover_click(ed, t.oid, "left")          # parent, between it and its old parent
+    assert doc.topic(t.oid).parent.oid == new.oid and new.parent.oid == parent_oid
+
+    # a left-side main topic: children grow to the left
+    left_main = next(m for m in doc.root.children if doc.main_sides()[m.oid] < 0)
+    new = _hover_click(ed, left_main.oid, "left")
+    assert new.parent.oid == left_main.oid
+    new = _hover_click(ed, left_main.oid, "right")
+    assert doc.topic(left_main.oid).parent.oid == new.oid and new.is_main
+    assert doc.main_sides()[new.oid] < 0, "the new parent stays on the left side"
+
+    # central topic: left / right add a main topic on that side
+    n_main = len(doc.root.children)
+    new = _hover_click(ed, doc.root.oid, "left")
+    assert new.is_main and doc.main_sides()[new.oid] < 0
+    new = _hover_click(ed, doc.root.oid, "right")
+    assert new.is_main and doc.main_sides()[new.oid] > 0
+    new = _hover_click(ed, doc.root.oid, "top")
+    assert new.is_main
+    assert len(doc.root.children) == n_main + 3
+    ed.close()
+
+
+def test_plus_on_four_sides_org(app, sample_path):
+    ed = _open("org")
+    doc = ed.doc
+    t = _find(doc, "Design")                        # a main topic: siblings sit side by side
+    idx = t.index_in_parent()
+    new = _hover_click(ed, t.oid, "left")
+    assert new.parent.is_central and new.index_in_parent() == idx
+    new = _hover_click(ed, t.oid, "right")
+    assert new.parent.is_central and new.index_in_parent() == doc.topic(t.oid).index_in_parent() + 1
+    new = _hover_click(ed, t.oid, "bottom")
+    assert new.parent.oid == t.oid
+    new = _hover_click(ed, t.oid, "top")
+    assert doc.topic(t.oid).parent.oid == new.oid
+    ed.close()
+
+
+def test_collapse_button_on_the_line(app, sample_path):
+    from PySide6.QtCore import QEvent
+    ed = _open("map")
+    t = _find(ed.doc, "Design")
+    item = ed.scene.topic_items[t.oid]
+    tr = item.toggle_rect()
+    assert tr is not None
+    side = ed.doc.main_sides()[t.oid]
+    # it sits on the branch line, outside the topic box, and is drawn without hovering
+    assert (tr.left() > item.node.w) if side > 0 else (tr.right() < 0)
+    assert abs(tr.center().y() - item.node.anchor_y) < 0.01
+    assert not item.hover
+    ed.ensure_visible(t.oid)
+    QApplication.processEvents()
+    pos = item.mapToScene(tr.center())
+    _mouse(ed.view, QEvent.MouseButtonPress, pos, Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseButtonRelease, pos, Qt.NoButton)
+    assert ed.doc.topic(t.oid).collapsed
+    item = ed.scene.topic_items[t.oid]
+    assert item.toggle_rect() is not None, "a collapsed topic keeps its button (showing the count)"
+    ed.close()
+
+
+def test_connector_styles_and_boxed_subtopics(app, sample_path):
+    from PySide6.QtGui import QPainterPath
+    from openmmap.gui.items import connector_path
+
+    ed = _open("map")
+    curved = {(p.oid, c.oid): connector_path(p, c, k, "curved") for p, c, k in ed.layout.connectors if k == "h"}
+    assert any(any(path.elementAt(i).type == QPainterPath.CurveToElement for i in range(path.elementCount()))
+               for path in curved.values())
+    for mode in ("map", "org", "tree"):
+        ed.set_layout_mode(mode)
+        ed.set_connector_style("angled")
+        for p, c, k in ed.layout.connectors:
+            if k == "callout":
+                continue
+            path = connector_path(p, c, k, "angled")
+            pts = [path.elementAt(i) for i in range(path.elementCount())]
+            assert all(e.type in (QPainterPath.MoveToElement, QPainterPath.LineToElement) for e in pts)
+            # every segment is horizontal or vertical: sharp right-angled corners
+            for a, b in zip(pts, pts[1:]):
+                assert abs(a.x - b.x) < 1e-6 or abs(a.y - b.y) < 1e-6, (mode, p.text, c.text)
+        assert not ed.render_image(0.5).isNull()
+    ed.set_layout_mode("map")
+    ed.set_connector_style("straight")
+    for p, c, k in ed.layout.connectors:
+        if k == "h":
+            assert connector_path(p, c, k, "straight").elementCount() == 2
+
+    sub = _find(ed.doc, "Prototype")
+    assert ed.layout.by_oid[sub.oid].style.shape == "Line"
+    ed.set_box_subtopics(True)
+    assert ed.layout.by_oid[sub.oid].style.shape == "RoundedRectangle"
+    assert ed.layout.by_oid[sub.oid].style.fill is not None
+    ed.set_box_subtopics(False)
+    assert ed.layout.by_oid[sub.oid].style.shape == "Line"
+    assert not ed.modified, "display options do not change the map"
+    ed.close()
+
+
+def test_screenshot_becomes_picture_topic(app, sample_path, tmp_path, fake_clipboard):
+    from PySide6.QtCore import QMimeData
+    from PySide6.QtGui import QImage
+
+    ed = _open("map")
+    target = _find(ed.doc, "Design")
+    shot = QImage(800, 450, QImage.Format_RGB32)
+    shot.fill(QColor("#3366cc"))
+    md = QMimeData()
+    md.setImageData(shot)
+    fake_clipboard.setMimeData(md)
+
+    ed.select([target.oid])
+    n = len(target.children)
+    ed.paste()
+    pic = ed.doc.topic(ed.current)
+    assert pic.parent.oid == target.oid and len(ed.doc.topic(target.oid).children) == n + 1
+    assert pic.text == "" and pic.image_uri
+    node = ed.layout.by_oid[pic.oid]
+    assert node.image_only and node.style.shape == "None", "shown as the picture itself, without a box"
+    assert abs(node.image_rect.width() - 360) < 1 and abs(node.w - node.image_rect.width()) < 1
+    assert not ed.inline_active()
+
+    ed.set_image_width(500)
+    node = ed.layout.by_oid[pic.oid]
+    assert abs(node.image_rect.width() - 500) < 1 and abs(node.image_rect.height() - 281.25) < 1
+    ed.scale_images(0.8)
+    assert abs(ed.layout.by_oid[pic.oid].image_rect.width() - 400) < 1
+
+    # Ctrl+Shift+V puts the image inside the selected topic instead
+    ed.select([target.oid])
+    ed.paste_image_into_topic()
+    assert ed.doc.topic(target.oid).image_uri and not ed.layout.by_oid[target.oid].image_only
+
+    out = tmp_path / "pic.mmap"
+    ed.doc.save(str(out))
+    again = MapDocument.load(str(out))
+    p2 = again.topic(pic.oid)
+    assert p2.image_uri and again.get_part(p2.image_uri) and p2.image_size == (400.0, 225.0)
+    ed.close()
+
+
+def test_relationship_drawing(app, sample_path):
+    from PySide6.QtCore import QEvent
+    ed = _open("map")
+    doc = ed.doc
+    a, b = _find(doc, "Design"), _find(doc, "Marketing")
+    n = len(doc.relationships)
+    ed.clear_selection()
+    ed.start_relationship()                         # nothing selected: pick the source first
+    assert ed.pending_relationship == ed.PICK_SOURCE
+    for oid in (a.oid, b.oid):
+        ed.ensure_visible(oid)
+        QApplication.processEvents()
+        item = ed.scene.topic_items[oid]
+        pos = item.mapToScene(QPointF(item.node.w / 2, item.node.h / 2))
+        _mouse(ed.view, QEvent.MouseMove, pos, Qt.NoButton)
+        if oid == b.oid:
+            assert ed.scene._rel_preview is not None, "a dashed line follows the pointer"
+            assert not item.plus_visible(), "no + buttons while drawing a relationship"
+        _mouse(ed.view, QEvent.MouseButtonPress, pos, Qt.LeftButton)
+        _mouse(ed.view, QEvent.MouseButtonRelease, pos, Qt.NoButton)
+    assert len(doc.relationships) == n + 1
+    rel = doc.relationships[-1]
+    assert (rel.source, rel.target) == (a.oid, b.oid)
+    assert ed.pending_relationship is None and ed.scene._rel_preview is None
+    assert ed.selected_rel == rel.oid
+    item = ed.scene.rel_items[rel.oid]
+    from openmmap.gui.items import relationship_pen
+    assert relationship_pen(item.color).style() == Qt.CustomDashLine
+
+    ed.select([a.oid])                              # one selected: Esc cancels
+    ed.start_relationship()
+    assert ed.pending_relationship == a.oid
+    ed.handle_key(QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+    assert ed.pending_relationship is None
     ed.close()
 
 

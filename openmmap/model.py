@@ -609,6 +609,17 @@ class Topic:
         if width and height:
             ET.SubElement(img, ap("ImageSize"), {"Width": f"{width:.2f}", "Height": f"{height:.2f}"})
 
+    def set_image_size(self, width: float, height: float) -> None:
+        """Change the displayed size of the topic's image (the picture data is unchanged)."""
+        img = self.el.find(ap("Image"))
+        if img is None:
+            return
+        sz = img.find(".//" + ap("ImageSize"))
+        if sz is None:
+            sz = ET.SubElement(img, ap("ImageSize"))
+        sz.set("Width", f"{width:.2f}")
+        sz.set("Height", f"{height:.2f}")
+
     def remove_image(self) -> None:
         self._remove("Image")
 
