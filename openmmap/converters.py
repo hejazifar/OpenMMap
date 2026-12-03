@@ -1,6 +1,7 @@
 """Import / export of maps to other formats (Markdown, OPML, FreeMind, HTML, text)."""
 from __future__ import annotations
 
+import base64
 import re
 import xml.etree.ElementTree as ET
 from html import escape
@@ -180,7 +181,39 @@ def to_freemind(doc: MapDocument) -> str:
     return ET.tostring(fm, encoding="unicode") + "\n"
 
 
-def to_html(doc: MapDocument) -> str:
+def _image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG"):
+        return "image/png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:2] == b"BM":
+        return "image/bmp"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if b"<svg" in data[:512]:
+        return "image/svg+xml"
+    return None
+
+
+def _data_uri(data: bytes, mime: str) -> str:
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+
+def to_html(doc: MapDocument, map_png: bytes | None = None, map_size: tuple | None = None) -> str:
+    """A self-contained web page: the map picture (``map_png``, drawn by the GUI;
+    ``map_size`` is its size in CSS pixels) followed by a collapsible outline with
+    notes, links, tags and pictures."""
+    def picture(t: Topic) -> str:
+        data = t.image_bytes() if t.image_uri else None
+        mime = _image_mime(data) if data else None
+        if not mime:
+            return ""
+        size = t.image_size
+        dims = f' width="{round(size[0])}" height="{round(size[1])}"' if size else ""
+        return f'<img class="pic" src="{_data_uri(data, mime)}"{dims} alt="">'
+
     def render(t: Topic) -> str:
         bits = []
         if t.priority:
@@ -190,6 +223,9 @@ def to_html(doc: MapDocument) -> str:
         text = escape(t.text or "").replace("\n", "<br>")
         if t.hyperlink:
             text = f'<a href="{escape(t.hyperlink, quote=True)}">{text}</a>'
+        pic = picture(t)
+        if pic:
+            bits.append(pic)
         bits.append(f'<span class="t">{text}</span>')
         for lbl in t.labels:
             bits.append(f'<span class="tag">{escape(lbl)}</span>')
@@ -202,6 +238,14 @@ def to_html(doc: MapDocument) -> str:
 
     title = escape(doc.root.text or "Map")
     floats = "".join(f"<li>{render(f)}</li>" for f in doc.root.floating)
+    root_pic = picture(doc.root)
+    map_block = script = ""
+    if map_png:
+        dims = f' width="{round(map_size[0])}" height="{round(map_size[1])}"' if map_size else ""
+        map_block = (f'<figure class="map"><img src="{_data_uri(map_png, "image/png")}"{dims} '
+                     f'alt="Map: {title}" title="Click to zoom in or out"></figure>\n<h2>Outline</h2>')
+        script = ("<script>document.querySelectorAll('.map img').forEach(function(i){"
+                  "i.addEventListener('click',function(){i.parentNode.classList.toggle('zoom')})})</script>")
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -212,10 +256,18 @@ summary{{cursor:pointer}} .t{{font-weight:500}} .note{{color:#52606d;font-size:.
 .tag{{background:#e4e7eb;border-radius:8px;padding:0 6px;font-size:.8em;margin-left:4px}}
 .prio{{display:inline-block;width:1.3em;height:1.3em;border-radius:50%;background:#d64545;color:#fff;
 text-align:center;font-size:.75em;line-height:1.3em}} .prog{{color:#2f8132;font-size:.8em}}
-h1{{font-size:1.5em}}
+.pic{{display:block;max-width:min(240px,100%);height:auto;margin:4px 0;border-radius:3px}}
+summary .pic{{display:inline-block;vertical-align:middle;margin:2px 4px}}
+.map{{margin:0 0 28px;overflow:auto;border:1px solid #d9e2ec;border-radius:8px}}
+.map img{{display:block;max-width:100%;height:auto;cursor:zoom-in}}
+.map.zoom img{{max-width:none;cursor:zoom-out}}
+h1{{font-size:1.5em}} h2{{font-size:1.15em;color:#52606d}}
 </style></head><body><h1>{title}</h1>
+{map_block}
+{root_pic}
 <ul>{''.join(f'<li>{render(c)}</li>' for c in doc.root.children)}</ul>
 {f'<h2>Floating topics</h2><ul>{floats}</ul>' if floats else ''}
+{script}
 </body></html>
 """
 
@@ -386,5 +438,5 @@ EXPORTERS = {
     "txt": ("Text outline (*.txt)", to_text),
     "opml": ("OPML (*.opml)", to_opml),
     "mm": ("FreeMind / Freeplane (*.mm)", to_freemind),
-    "html": ("HTML outline (*.html)", to_html),
+    "html": ("Web page (*.html)", to_html),
 }

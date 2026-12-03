@@ -1379,13 +1379,25 @@ class MapEditor(QWidget):
         p.end()
         return img
 
-    def preview_png(self) -> bytes:
-        rect = self.scene.content_rect()
-        img = self.render_image(scale=min(1.0, 512 / max(rect.width(), rect.height(), 1)))
+    @staticmethod
+    def _png(img: QImage) -> bytes:
         buf = QBuffer()
         buf.open(QIODevice.WriteOnly)
         img.save(buf, "PNG")
         return bytes(buf.data())
+
+    def preview_png(self) -> bytes:
+        rect = self.scene.content_rect()
+        return self._png(self.render_image(scale=min(1.0, 512 / max(rect.width(), rect.height(), 1))))
+
+    def export_html(self, path: str) -> None:
+        """A web page with the map as it looks here (sharp on high-DPI screens,
+        click to zoom) and the collapsible outline below it."""
+        rect = self.scene.content_rect().adjusted(-30, -30, 30, 30)
+        img = self.render_image(scale=2.0, max_side=12000)
+        html = converters.to_html(self.doc, self._png(img), (rect.width(), rect.height()))
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(html)
 
     def export_png(self, path: str, scale: float = 2.0) -> bool:
         return self.render_image(scale).save(path)

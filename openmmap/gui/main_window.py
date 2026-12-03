@@ -633,6 +633,8 @@ class MainWindow(QMainWindow):
                 ed.export_svg(path)
             elif kind == "pdf":
                 ed.export_pdf(path)
+            elif kind == "html":
+                ed.export_html(path)
             else:
                 with open(path, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(converters.EXPORTERS[kind][1](ed.doc))

@@ -641,6 +641,66 @@ def test_boundary_around_selected_subtopics(app, sample_path):
     ed.close()
 
 
+def test_pdf_text_keeps_its_size(app, sample_path, tmp_path):
+    """PDF/print/SVG devices have their own DPI; text used to come out too big and was cut off."""
+    from PySide6.QtGui import QFont, QImage, QPainter
+    from openmmap.gui.items import _screen_dpi, device_font
+
+    img = QImage(10, 10, QImage.Format_ARGB32)
+    img.setDotsPerMeterX(round(144 / 0.0254))
+    img.setDotsPerMeterY(round(144 / 0.0254))
+    p = QPainter(img)
+    f = QFont("Segoe UI")
+    f.setPointSizeF(12)
+    assert device_font(f, p).pointSizeF() == pytest.approx(12 * _screen_dpi() / 144, abs=0.01)
+    p.end()
+
+    # the whole map drawn on a 192-DPI device must look like it does at screen DPI
+    from PySide6.QtCore import QRectF
+    ed = _open("map")
+    src = ed.scene.content_rect()
+
+    def render(dpi):
+        im = QImage(int(src.width()), int(src.height()), QImage.Format_ARGB32)
+        im.setDotsPerMeterX(round(dpi / 0.0254))
+        im.setDotsPerMeterY(round(dpi / 0.0254))
+        im.fill(QColor("white"))
+        painter = QPainter(im)
+        ed._render(painter, QRectF(im.rect()), src)
+        painter.end()
+        gray = im.scaledToWidth(im.width() // 2).convertToFormat(QImage.Format_Grayscale8)
+        return bytes(gray.constBits())          # copy while ``gray`` is alive
+
+    screen, hi = render(_screen_dpi()), render(192)
+    differing = sum(1 for a, b in zip(screen, hi) if abs(a - b) > 60) / len(screen)
+    assert differing < 0.003, f"{differing:.2%} of the map looks different at 192 DPI"
+    out = str(tmp_path / "map.pdf")
+    ed.export_pdf(out)
+    assert os.path.getsize(out) > 1000
+    ed.close()
+
+
+def test_html_export_shows_the_map(app, sample_path, tmp_path):
+    import base64
+    import re
+    from PySide6.QtGui import QImage
+
+    ed = _open("map")
+    shot = QImage(300, 120, QImage.Format_RGB32)
+    shot.fill(QColor("#3366cc"))
+    ed.add_picture_topic(shot, parent_oid=_find(ed.doc, "Design").oid)
+    out = tmp_path / "map.html"
+    ed.export_html(str(out))
+    html = out.read_text(encoding="utf-8")
+    m = re.search(r'<figure class="map"><img src="data:image/png;base64,([^"]+)" width="(\d+)" height="(\d+)"', html)
+    assert m, "the page starts with the map picture"
+    img = QImage.fromData(base64.b64decode(m.group(1)))
+    assert not img.isNull() and abs(img.width() - 2 * int(m.group(2))) <= 2, "drawn at 2x for sharp screens"
+    assert "<h2>Outline</h2>" in html and "Customer interviews" in html
+    assert '<img class="pic" src="data:image/png;base64,' in html, "pictures appear in the outline too"
+    ed.close()
+
+
 def test_main_window(app, sample_path, tmp_path):
     win = MainWindow()
     win.open_file(sample_path)

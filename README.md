@@ -77,7 +77,9 @@ You can also install it as a package with `pip install .`, which adds an `openmm
 **Working with files**
 - Opens and saves `.mmap`. Saving also writes a fresh `Preview.png` thumbnail into the file.
 - Imports FreeMind/Freeplane `.mm`, OPML, and Markdown or plain-text outlines
-- Exports PNG, SVG, PDF, Markdown, text outline, OPML, FreeMind `.mm`, and a collapsible HTML outline
+- Exports PNG, SVG, PDF, Markdown, text outline, OPML, FreeMind `.mm`, and a web page (a single `.html`
+  file with the map as drawn, click to zoom, followed by a collapsible outline with notes, links and
+  pictures)
 - Prints the map
 - Outline panel, find bar (searches text, notes and tags), recent files, and drag a file onto the window
   to open it

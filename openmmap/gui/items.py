@@ -30,6 +30,36 @@ PLUS_TIPS = {
 }
 
 
+# ============================================================================ text on any device
+_SCREEN_DPI: int | None = None
+
+
+def _screen_dpi() -> int:
+    """The DPI text is measured at: Qt sizes fonts for the primary screen."""
+    global _SCREEN_DPI
+    if _SCREEN_DPI is None:
+        from PySide6.QtGui import QGuiApplication
+        screen = QGuiApplication.primaryScreen()
+        _SCREEN_DPI = round(screen.logicalDotsPerInchY()) if screen is not None else 96
+    return _SCREEN_DPI
+
+
+def device_font(font: QFont, p: QPainter) -> QFont:
+    """``font`` for drawing on the painter's device at the size it was laid out at.
+
+    Point sizes are turned into pixels with the device's DPI and the painter then
+    scales the map to the page as well, so on a PDF, printer or SVG device text
+    came out larger or smaller than its box. This cancels the device's DPI."""
+    dev = p.device()
+    dpi = dev.logicalDpiY() if dev is not None else 0
+    ref = _screen_dpi()
+    if dpi <= 0 or dpi == ref or font.pointSizeF() <= 0:
+        return font
+    f = QFont(font)
+    f.setPointSizeF(font.pointSizeF() * ref / dpi)
+    return f
+
+
 # ============================================================================ shapes
 def shape_path(shape: str, r: QRectF) -> QPainterPath:
     path = QPainterPath()
@@ -454,28 +484,32 @@ class TopicItem(QGraphicsItem):
             else:
                 icons.paint_icon(p, ir, value)
 
-        p.setFont(st.font)
+        p.setFont(device_font(st.font, p))
         p.setPen(st.text_color)
         if n.text.strip():
-            p.drawText(n.text_rect, TEXT_FLAGS, n.text)
+            text_box = n.text_rect
+            if export:   # glyph widths differ a little on other devices: keep the screen's line breaks
+                pad = 2.0 + text_box.width() * 0.04
+                text_box = text_box.adjusted(-pad, 0, pad, 0)
+            p.drawText(text_box, TEXT_FLAGS | Qt.TextDontClip, n.text)
 
         muted = QColor(theme.muted_text) if st.fill is None or st.fill.lightness() > 110 else QColor("#e5e7eb")
         for ir, kind in n.indicators:
             icons.paint_indicator(p, ir, kind, muted)
 
         if n.labels:
-            p.setFont(n.small_font)
+            p.setFont(device_font(n.small_font, p))
             for lr, text in n.labels:
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(st.branch.red(), st.branch.green(), st.branch.blue(), 38))
                 p.drawRoundedRect(lr, lr.height() / 2, lr.height() / 2)
                 p.setPen(st.text_color)
-                p.drawText(lr, Qt.AlignCenter, text)
+                p.drawText(lr, Qt.AlignCenter | Qt.TextDontClip, text)
 
         if n.task_rect is not None:
-            p.setFont(n.small_font)
+            p.setFont(device_font(n.small_font, p))
             p.setPen(muted)
-            p.drawText(n.task_rect, Qt.AlignCenter, n.task_text)
+            p.drawText(n.task_rect, Qt.AlignCenter | Qt.TextDontClip, n.task_text)
 
         # collapse / expand button on the branch junction: always shown on screen;
         # exports only mark collapsed branches
