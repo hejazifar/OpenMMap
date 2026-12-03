@@ -362,3 +362,92 @@ def test_relationship_shape(mm_doc):
     assert rel.el.find(f"{{{AP_NS}}}RelationshipLineShape").get("LineShape") == "urn:mindjet:Bezier"
     rel.line_shape = None
     assert rel.line_shape is None and "RelationshipLineShape" not in _names(rel.el)
+
+
+OLD_OPENMMAP = """<?xml version="1.0" encoding="UTF-8"?>
+<ap:Map xmlns:ap="http://schemas.mindjet.com/MindManager/Application/2003"
+        xmlns:cor="http://schemas.mindjet.com/MindManager/Core/2003">
+  <ap:OneTopic><ap:Topic OId="C">
+    <ap:SubTopics>
+      <ap:Topic OId="M"><ap:Text PlainText="From MindManager"/>
+        <ap:Offset CX="-24.5" CY="150."/>
+        <ap:AttachmentGroup><ap:AttachmentData FileName="spec.txt" AttachmentId="x1">
+          <cor:Uri>mmarch://bin/spec.bin</cor:Uri></ap:AttachmentData>
+          <ap:AttachmentData FileName="inline.txt"><cor:Base64>SU5MSU5F</cor:Base64></ap:AttachmentData>
+        </ap:AttachmentGroup>
+      </ap:Topic>
+      <ap:Topic OId="O"><ap:Text PlainText="Saved by an earlier OpenMMap"/>
+        <ap:Offset CX="160.00" CY="-35.00"/>
+        <ap:Image><ap:ImageData><cor:Uri>mmarch://bin/old.png</cor:Uri></ap:ImageData>
+          <ap:ImageSize Width="120.00" Height="80.00"/></ap:Image>
+        <ap:Attachments><ap:Attachment OId="a" FileName="notes.txt"><ap:AttachmentData AttachmentId="z">
+          <cor:Uri>mmarch://bin/notes.txt</cor:Uri></ap:AttachmentData></ap:Attachment></ap:Attachments>
+        <ap:Boundary/>
+      </ap:Topic>
+    </ap:SubTopics>
+    <ap:FloatingTopics>
+      <ap:Topic OId="F"><ap:Text PlainText="Legend"/><ap:Offset CX="-816.35" CY="1238.18"/></ap:Topic>
+      <ap:Topic OId="Q"><ap:Text PlainText="Quarter"/><ap:Offset CX="12.25" CY="-3.75"/></ap:Topic>
+    </ap:FloatingTopics>
+    <ap:Text PlainText="Root"/>
+  </ap:Topic></ap:OneTopic>
+</ap:Map>
+"""
+
+
+def test_units_attachments_and_old_files(tmp_path):
+    from openmmap.ns import MM
+    d = MapDocument.from_bytes(make_mmap(OLD_OPENMMAP, {"bin/spec.bin": b"SPEC", "bin/old.png": b"OLD",
+                                                        "bin/notes.txt": b"NOTES"}))
+    m, o, f, q = (d.topic(x) for x in "MOFQ")
+    # MindManager offsets are millimetres; earlier OpenMMap builds wrote pixels with two decimals
+    assert m.offset == pytest.approx((-24.5 * MM, 150 * MM))
+    assert f.offset == pytest.approx((-816.35, 1238.18), abs=0.01), "the Legend stays where it was"
+    assert q.offset == pytest.approx((12.25 * MM, -3.75 * MM)), ".25/.75 can be MindManager's"
+    assert o.offset == pytest.approx((160.0, -35.0), abs=0.01)
+    # ... and are stored in millimetres from now on
+    off = f.el.find(f"{{{AP_NS}}}Offset")
+    assert float(off.get("CX")) == pytest.approx(-816.35 / MM, abs=1e-3)
+    m.set_offset(100.0, -50.0)
+    assert float(m.el.find(f"{{{AP_NS}}}Offset").get("CX")) == pytest.approx(100 / MM, abs=1e-3)
+    assert m.offset == pytest.approx((100.0, -50.0), abs=1e-3)
+
+    # attachments as MindManager stores them, archive and inline
+    assert m.attachments == [("spec.txt", "mmarch://bin/spec.bin"), ("inline.txt", None)]
+    assert m.attachment_data(0) == b"SPEC" and m.attachment_data(1) == b"INLINE"
+    m.add_attachment("plan.pdf", b"PDF")
+    assert [n for n, _ in m.attachments] == ["spec.txt", "inline.txt", "plan.pdf"]
+    assert m.el.find(f"{{{AP_NS}}}AttachmentGroup/{{{AP_NS}}}AttachmentData[@FileName='plan.pdf']") is not None
+    m.remove_attachment(0)
+    assert [n for n, _ in m.attachments] == ["inline.txt", "plan.pdf"]
+
+    # what an earlier OpenMMap build wrote was moved to where MindManager looks
+    names = _names(o.el)
+    assert "Image" not in names and "Boundary" not in names and "Attachments" not in names
+    assert {"OneImage", "OneBoundary", "AttachmentGroup"} <= set(names)
+    assert o.image_size == pytest.approx((120.0, 80.0), abs=0.01) and o.image_bytes() == b"OLD"
+    assert o.has_boundary
+    assert o.attachments == [("notes.txt", "mmarch://bin/notes.txt")] and o.attachment_data(0) == b"NOTES"
+    assert names.index("OneImage") < names.index("Text") < names.index("AttachmentGroup"), "schema order"
+
+    path = tmp_path / "upgraded.mmap"
+    d.save(str(path))
+    again = MapDocument.load(str(path))
+    assert again.topic("F").offset == pytest.approx((-816.35, 1238.18), abs=0.01)
+    assert again.topic("O").attachment_data(0) == b"NOTES"
+
+
+def test_relationship_end_points(mm_doc):
+    from openmmap.ns import MM
+    rel = mm_doc.relationship("R")
+    assert rel.end_point(0) is None and rel.end_point(1) is None    # EndPointCX="0." means automatic
+    rel.set_end_points(None, (0.0, -30.0))
+    assert rel.end_point(1) == pytest.approx((0.0, -30.0), abs=1e-3)
+    con = rel.el.findall(f"{{{AP_NS}}}ConnectionGroup")[1].find(f"{{{AP_NS}}}Connection")
+    assert float(con.get("EndPointCY")) == pytest.approx(-30 / MM, abs=1e-3)
+    assert rel.el.find(f"{{{AP_NS}}}AutoRoute").get("AutoRouting") == "false"
+    rel.set_controls(None, None)
+    assert rel.el.find(f"{{{AP_NS}}}AutoRoute").get("AutoRouting") == "false", "an end is still pinned"
+    rel.set_end_points(None, None)
+    assert rel.end_point(1) is None and con.get("EndPointCX") == "0."
+    assert rel.el.find(f"{{{AP_NS}}}AutoRoute").get("AutoRouting") == "true"

@@ -922,8 +922,8 @@ class MapEditor(QWidget):
         t = self.doc.topic(oid)
         if t is None or not t.attachments:
             return
-        name, uri = t.attachments[index]
-        data = self.doc.get_part(uri)
+        name, _uri = t.attachments[index]
+        data = t.attachment_data(index)
         if data is None:
             self.statusMessage.emit("The attachment data is missing from the map file.")
             return
@@ -1011,18 +1011,22 @@ class MapEditor(QWidget):
         self.scene.update()
         self.statusMessage.emit("")
 
-    def set_relationship_controls(self, oid: str, c0, c1, label: str = "Reshape relationship") -> None:
-        """Save a relationship's control points (pixel offsets from its topics' centres)."""
+    def set_relationship_geometry(self, oid: str, controls=(None, None), ends=(None, None),
+                                  label: str = "Reshape relationship") -> None:
+        """Save a relationship's control points and pinned end points (pixel offsets
+        from its topics' centres; None = automatic)."""
         if self.doc.relationship(oid) is None:
             return
         with self.change(label):
-            self.doc.relationship(oid).set_controls(c0, c1)
+            rel = self.doc.relationship(oid)
+            rel.set_controls(*controls)
+            rel.set_end_points(*ends)
         self.select_relationship(oid)
 
     def reset_relationship_shape(self) -> None:
-        """Let the selected relationship route itself again."""
+        """Let the selected relationship route itself again, ends included."""
         if self.selected_rel:
-            self.set_relationship_controls(self.selected_rel, None, None, "Reset relationship shape")
+            self.set_relationship_geometry(self.selected_rel, label="Reset relationship shape")
 
     def relationship_line_shape(self) -> str | None:
         rel = self.doc.relationship(self.selected_rel) if self.selected_rel else None

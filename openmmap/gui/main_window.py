@@ -46,8 +46,9 @@ toward the parent = parent topic, across = topic before / after</td></tr>
 <tr><td><b>Ctrl+K</b></td><td>Hyperlink</td></tr>
 <tr><td><b>Ctrl+T</b></td><td>Edit notes</td></tr>
 <tr><td><b>Ctrl+Shift+R</b></td><td>Relationship (dashed arrow): click the first topic, then the second
-(or select two topics first). Click a relationship to show its handles: drag a handle or the
-line itself to reshape it; right-click it for its line shape</td></tr>
+(or select two topics first). Click a relationship to show its handles: drag a round handle
+around its topic to change where the line meets it, a diamond or the line itself to reshape it;
+right-click it for its line shape or to reset it</td></tr>
 <tr><td><b>Ctrl+Shift+B</b></td><td>Boundary around the selected topic; with several subtopics selected,
 one boundary around all of them</td></tr>
 <tr><td><b>Ctrl+X / C / V</b></td><td>Cut / copy / paste topics (text outlines paste as topics;

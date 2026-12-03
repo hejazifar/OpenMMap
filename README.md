@@ -38,8 +38,9 @@ You can also install it as a package with `pip install .`, which adds an `openmm
 - Relationships: dashed arrows between any two topics. Click **Relationship**, then the first topic,
   then the second; a dashed line follows the pointer while you choose. They use the same line style as
   the branches (curved, angled or straight), or their own (right-click → **Line shape**). Click a
-  relationship to show its diamond handles, then drag a handle or the line itself to reshape it;
-  **Reset shape** on the right-click menu goes back to the automatic route.
+  relationship to show its handles. Drag a round handle around its topic's outline to choose where
+  the line meets that topic; drag a diamond handle or the line itself to reshape it. **Reset shape**
+  on the right-click menu goes back to the automatic route.
 - Boundaries around a branch, or one boundary around several selected subtopics (select them, then
   **Boundary**)
 - Collapse and expand with the − button that sits on the branch line where it splits (always visible;
@@ -113,12 +114,16 @@ attachments. The XML vocabulary handled here is the publicly observed MindManage
 and related elements.
 
 Reading and round-tripping are designed to be safe. Elements and attributes that OpenMMap does not model
-are left exactly where they were. Pictures, boundaries and relationship shapes are written the way the
-schema says: MindManager ships its XML schema inside every map, in the `xsd/` folder. Picture sizes and
-relationship control points are stored in millimetres, as MindManager does. Other new elements, such as attachments and the
-names of some stock icons, are still best-effort: they were inferred from public descriptions of the
-format and have not been checked against every MindManager version. If a map edited here behaves
-unexpectedly in MindManager, please open an issue and attach a small sample file.
+are left exactly where they were. Pictures, boundaries, attachments, topic positions and relationship
+shapes (control points and end points) are written the way the schema says: MindManager ships its XML
+schema inside every map, in the `xsd/` folder. Sizes and positions are stored in millimetres, as
+MindManager does. The names of some stock icons are still best-effort: they were inferred from public
+descriptions of the format and have not been checked against every MindManager version. If a map
+edited here behaves unexpectedly in MindManager, please open an issue and attach a small sample file.
+
+Earlier OpenMMap builds wrote pictures, boundaries and attachments where MindManager does not look,
+and floating-topic positions in pixels. Such maps are corrected when they are opened, so saving them
+once makes them display properly in MindManager.
 
 MindManager has no boundary around several sibling topics. When you draw one in OpenMMap, each of those
 topics gets an ordinary boundary, tagged with a shared group id in a `<cor:Custom>` element (the

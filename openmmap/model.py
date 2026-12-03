@@ -51,6 +51,23 @@ _IMAGE_ORDER = ["ImageViewGroup", "ImageData", "ImageSize", "AlternateImageData"
 def _num(value: float) -> str:
     return f"{value:.4f}"
 
+
+_TWO_DECIMALS = re.compile(r"^-?\d+\.(\d\d)$")
+
+
+def _legacy_pixels(values) -> bool:
+    """Whether offset numbers were written in pixels by an earlier OpenMMap build.
+
+    Those builds always wrote two decimals ('-816.35', '150.00'). MindManager
+    writes millimetres as exact binary fractions ('150.', '-24.5',
+    '-16.265972137451171875'), so two decimals ending in anything but .25 or
+    .75 can only come from OpenMMap."""
+    for v in values:
+        m = _TWO_DECIMALS.match((v or "").strip())
+        if m and m.group(1) not in ("25", "75"):
+            return True
+    return False
+
 SHAPES = ("RoundedRectangle", "Rectangle", "Oval", "Capsule", "Hexagon", "Line", "None")
 IMAGE_TYPES = {
     "png": "urn:mindjet:PngImage", "jpg": "urn:mindjet:JpegImage", "jpeg": "urn:mindjet:JpegImage",
@@ -354,18 +371,24 @@ class Topic:
     # ------------------------------------------------------------ position
     @property
     def offset(self) -> tuple[float, float] | None:
+        """Position relative to the parent topic, in pixels (MindManager stores millimetres)."""
         e = self.el.find(ap("Offset"))
         if e is None:
             return None
+        raw = (e.get("CX", "0"), e.get("CY", "0"))
         try:
-            return float(e.get("CX", "0")), float(e.get("CY", "0"))
+            x, y = float(raw[0]), float(raw[1])
         except ValueError:
             return None
+        if _legacy_pixels(raw):
+            return x, y
+        return x * MM, y * MM
 
     def set_offset(self, cx: float, cy: float) -> None:
+        """Set the position relative to the parent topic (pixels)."""
         e = self._ensure("Offset")
-        e.set("CX", f"{cx:.2f}")
-        e.set("CY", f"{cy:.2f}")
+        e.set("CX", _num(cx / MM))
+        e.set("CY", _num(cy / MM))
 
     def clear_offset(self) -> None:
         self._remove("Offset")
@@ -679,35 +702,60 @@ class Topic:
         self._remove("Image")
 
     # ------------------------------------------------------------ attachments
+    def _attachment_els(self) -> list:
+        """(container, element) per attachment: MindManager's
+        <ap:AttachmentGroup><ap:AttachmentData FileName=...>, then any old-style
+        <ap:Attachments><ap:Attachment> written by earlier OpenMMap builds."""
+        out: list = []
+        g = self.el.find(ap("AttachmentGroup"))
+        if g is not None:
+            out += [(g, a) for a in g.findall(ap("AttachmentData"))]
+        old = self.el.find(ap("Attachments"))
+        if old is not None:
+            out += [(old, a) for a in old.findall(ap("Attachment"))]
+        return out
+
     @property
     def attachments(self) -> list[tuple[str, str | None]]:
-        g = self.el.find(ap("Attachments"))
+        """(file name, archive URI or None) per attachment."""
         result: list = []
-        if g is None:
-            return result
-        for a in g.findall(ap("Attachment")):
+        for _g, a in self._attachment_els():
             uri = next((u.text.strip() for u in a.iter(cor("Uri")) if u.text and u.text.strip()), None)
             name = a.get("FileName") or (uri.rsplit("/", 1)[-1] if uri else "attachment")
             result.append((name, uri))
         return result
 
+    def attachment_data(self, index: int) -> bytes | None:
+        """The file data of attachment ``index``, from the archive or inline base64."""
+        els = self._attachment_els()
+        if not 0 <= index < len(els):
+            return None
+        a = els[index][1]
+        uri = next((u.text.strip() for u in a.iter(cor("Uri")) if u.text and u.text.strip()), None)
+        if uri:
+            return self.doc.get_part(uri)
+        b = a.find(".//" + cor("Base64"))
+        try:
+            return base64.b64decode("".join((b.text or "").split())) if b is not None else None
+        except (ValueError, TypeError):
+            return None
+
     def add_attachment(self, filename: str, data: bytes) -> None:
         ext = os.path.splitext(filename)[1].lstrip(".") or "bin"
         uri = self.doc.add_part(data, ext)
-        g = self._ensure("Attachments")
-        a = ET.SubElement(g, ap("Attachment"), {"OId": new_oid(), "FileName": os.path.basename(filename)})
-        d = ET.SubElement(a, ap("AttachmentData"), {"AttachmentId": new_oid()})
-        u = ET.SubElement(d, cor("Uri"))
+        g = self._ensure("AttachmentGroup")
+        a = ET.Element(ap("AttachmentData"), {"FileName": os.path.basename(filename), "AttachmentId": new_oid()})
+        insert_ordered(g, a, ["AttachmentData", "AttachmentsPermissions"])
+        u = ET.SubElement(a, cor("Uri"))
         u.text = uri
 
     def remove_attachment(self, index: int) -> None:
-        g = self.el.find(ap("Attachments"))
-        if g is None:
+        els = self._attachment_els()
+        if not 0 <= index < len(els):
             return
-        items = g.findall(ap("Attachment"))
-        if 0 <= index < len(items):
-            g.remove(items[index])
-        if not g.findall(ap("Attachment")):
+        g, a = els[index]
+        g.remove(a)
+        if len(g) == 0:
             self.el.remove(g)
 
     # ------------------------------------------------------------ boundary
@@ -829,7 +877,42 @@ class Relationship:
             else:
                 con.set("CX", _num(c[0] / MM))
                 con.set("CY", _num(c[1] / MM))
-        auto = c0 is None and c1 is None
+        self._set_auto_route()
+
+    # Where the line meets each topic: EndPointCX/CY (millimetres) on each
+    # <ap:Connection>, an offset from the topic's centre; 0, 0 means automatic.
+    def end_point(self, index: int) -> tuple[float, float] | None:
+        """Attachment point of end ``index`` as a pixel offset from that topic's
+        centre, or None when the line picks it automatically."""
+        c = self._connection(index)
+        if c is None:
+            return None
+        try:
+            x, y = float(c.get("EndPointCX") or 0), float(c.get("EndPointCY") or 0)
+        except ValueError:
+            return None
+        if abs(x) < 1e-6 and abs(y) < 1e-6:
+            return None
+        return x * MM, y * MM
+
+    def set_end_points(self, e0: tuple[float, float] | None, e1: tuple[float, float] | None) -> None:
+        """Pin where the line meets each topic (pixel offsets); None leaves that end automatic."""
+        for i, e in ((0, e0), (1, e1)):
+            con = self._connection(i)
+            if con is None:
+                continue
+            if e is None:
+                if con.get("EndPointCX") is not None or con.get("EndPointCY") is not None:
+                    con.set("EndPointCX", "0.")
+                    con.set("EndPointCY", "0.")
+            else:
+                con.set("EndPointCX", _num(e[0] / MM))
+                con.set("EndPointCY", _num(e[1] / MM))
+        self._set_auto_route()
+
+    def _set_auto_route(self) -> None:
+        auto = (self.control(0) is None and self.control(1) is None
+                and self.end_point(0) is None and self.end_point(1) is None)
         ar = self.el.find(ap("AutoRoute"))
         if ar is None:
             if auto:
@@ -930,7 +1013,46 @@ class MapDocument:
         if local(root.tag) != "Map":
             raise MapFormatError("Not a MindManager map: root element is not <ap:Map>.")
         self.map_el = root
+        self._upgrade_old_openmmap()
         self.refresh()
+
+    def _upgrade_old_openmmap(self) -> None:
+        """Fix what earlier OpenMMap builds wrote in a way MindManager does not read.
+
+        Pictures, boundaries and attachments move to the elements MindManager
+        uses, and pixel offsets and picture sizes become millimetres. Maps written
+        by MindManager have none of these, so they are left exactly as they are."""
+        for el in list(self.map_el.iter(ap("Topic"))):
+            t = Topic(self, el, None, "child", None)
+            off = el.find(ap("Offset"))
+            if off is not None and _legacy_pixels((off.get("CX"), off.get("CY"))):
+                t.set_offset(*t.offset)
+            img = el.find(ap("Image"))
+            if img is not None and el.find(ap("OneImage")) is None:
+                size = t.image_size
+                if size and size[0] > 0 and size[1] > 0:
+                    t.set_image_size(*size)            # moves it and stores millimetres
+                else:
+                    el.remove(img)
+                    t._ensure("OneImage").append(img)
+            b = el.find(ap("Boundary"))
+            if b is not None and el.find(ap("OneBoundary")) is None:
+                el.remove(b)
+                t._ensure("OneBoundary").append(b)
+            old = el.find(ap("Attachments"))
+            if old is not None:
+                group = t._ensure("AttachmentGroup")
+                for a in old.findall(ap("Attachment")):
+                    data = a.find(ap("AttachmentData"))
+                    if data is None:
+                        continue
+                    a.remove(data)
+                    if a.get("FileName") and not data.get("FileName"):
+                        data.set("FileName", a.get("FileName"))
+                    insert_ordered(group, data, ["AttachmentData", "AttachmentsPermissions"])
+                el.remove(old)
+                if len(group) == 0:
+                    el.remove(group)
 
     def to_xml(self) -> bytes:
         register_prefixes(DEFAULT_PREFIXES)

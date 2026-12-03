@@ -106,7 +106,8 @@ class MapScene(QGraphicsScene):
             if a is None or b is None:
                 continue
             item = RelationshipItem(rel.oid, a.node.rect, b.node.rect, rel_color, rel.oid == rel_sel,
-                                    rel.line_shape or connector_style, (rel.control(0), rel.control(1)))
+                                    rel.line_shape or connector_style, (rel.control(0), rel.control(1)),
+                                    (rel.end_point(0), rel.end_point(1)))
             self.addItem(item)
             self.rel_items[rel.oid] = item
 
@@ -262,15 +263,15 @@ class MapView(QGraphicsView):
         return None
 
     def _rel_handle_at(self, pos: QPoint):
-        """(item, handle index) when ``pos`` is on a handle of the selected relationship."""
+        """(item, (kind, index)) when ``pos`` is on a handle of the selected relationship."""
         item = self.editor.scene.rel_items.get(self.editor.selected_rel or "")
         if item is None:
             return None
-        index = item.handle_at(self.mapToScene(pos), 8.0 / max(self.zoom(), 0.01))
-        return None if index is None else (item, index)
+        handle = item.handle_at(self.mapToScene(pos), 8.0 / max(self.zoom(), 0.01))
+        return None if handle is None else (item, handle)
 
     def _drag_relationship(self, pos: QPoint) -> None:
-        oid, index, start0, start1 = self._rel_drag
+        oid, handle, start0, start1 = self._rel_drag
         item = self.editor.scene.rel_items.get(oid)
         if item is None:
             self._mode = None
@@ -287,7 +288,7 @@ class MapView(QGraphicsView):
         self._moved = True
         scene_pos = self.mapToScene(pos)
         if self._mode == "relhandle":
-            item.drag_handle(index, scene_pos, 6.0 / max(self.zoom(), 0.01))
+            item.drag_handle(*handle, scene_pos, 6.0 / max(self.zoom(), 0.01))
         else:
             item.bend(start0, start1, scene_pos - self.mapToScene(self._press_pos))
 
@@ -312,10 +313,10 @@ class MapView(QGraphicsView):
             return
         if event.button() == Qt.LeftButton:
             grab = None if ed.pending_relationship else self._rel_handle_at(pos)
-            if grab is not None:       # reshape the selected relationship
-                item, index = grab
+            if grab is not None:       # reshape the selected relationship or move one of its ends
+                item, handle = grab
                 self._mode = "relhandle"
-                self._rel_drag = (item.rel_oid, index, QPointF(item.c0), QPointF(item.c1))
+                self._rel_drag = (item.rel_oid, handle, QPointF(item.c0), QPointF(item.c1))
                 return
             if isinstance(hit, TopicItem):
                 if ed.pending_relationship:
@@ -431,7 +432,7 @@ class MapView(QGraphicsView):
             item = self.editor.scene.rel_items.get(self._rel_drag[0])
             self._rel_drag = None
             if mode != "relpress" and self._moved and item is not None:
-                self.editor.set_relationship_controls(item.rel_oid, *item.control_offsets())
+                self.editor.set_relationship_geometry(item.rel_oid, item.control_offsets(), item.end_offsets())
             return
         if mode == "rubber" and self._rubber is not None:
             rect = self.mapToScene(self._rubber.geometry()).boundingRect()

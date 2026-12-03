@@ -612,51 +612,109 @@ def _simplify(points: list) -> list:
     return out
 
 
-def _enters(rect: QRectF, start: QPointF, toward: QPointF) -> bool:
-    """Whether a straight line from ``start`` (on the rect's border) to ``toward`` runs through the rect."""
-    length = _dist(start, toward)
-    if length < 1:
-        return False
-    return rect.contains(start + (toward - start) * (6.0 / length))
+def _border_point(rect: QRectF, q: QPointF) -> QPointF:
+    """The point of the rectangle's outline nearest to ``q``."""
+    x = min(max(q.x(), rect.left()), rect.right())
+    y = min(max(q.y(), rect.top()), rect.bottom())
+    if x == q.x() and y == q.y():          # inside: push out through the nearest side
+        d = {"l": q.x() - rect.left(), "r": rect.right() - q.x(),
+             "t": q.y() - rect.top(), "b": rect.bottom() - q.y()}
+        side = min(d, key=d.get)
+        if side == "l":
+            x = rect.left()
+        elif side == "r":
+            x = rect.right()
+        elif side == "t":
+            y = rect.top()
+        else:
+            y = rect.bottom()
+    return QPointF(x, y)
+
+
+def _side_normal(rect: QRectF, p: QPointF) -> QPointF:
+    """Outward direction of the side of ``rect`` that point ``p`` (on its outline) lies on."""
+    d = {(-1, 0): abs(p.x() - rect.left()), (1, 0): abs(p.x() - rect.right()),
+         (0, -1): abs(p.y() - rect.top()), (0, 1): abs(p.y() - rect.bottom())}
+    n = min(d, key=d.get)
+    return QPointF(*n)
+
+
+def _pinned_corner(rect: QRectF, p: QPointF, c: QPointF):
+    """For an angled line whose end is pinned at ``p``: its first corner (at least
+    a short stub away from the topic) and whether the first stretch is horizontal."""
+    n = _side_normal(rect, p)
+    if n.x():
+        x = max(c.x(), p.x() + 10) if n.x() > 0 else min(c.x(), p.x() - 10)
+        return QPointF(x, p.y()), True
+    y = max(c.y(), p.y() + 10) if n.y() > 0 else min(c.y(), p.y() - 10)
+    return QPointF(p.x(), y), False
 
 
 class RelationshipItem(QGraphicsPathItem):
     """Dashed arrow between two topics, drawn in the map's line style.
 
-    Its shape comes from two control points, one per end (what MindManager stores).
-    When the relationship is selected, diamond handles let you drag them: the
-    curve's control points, the corners of an angled line, or where a straight
-    line meets each topic. Dragging the line itself bends it."""
+    MindManager stores a relationship's shape per end: a control point and an
+    optional pinned end point, both as offsets from that end's topic. When the
+    relationship is selected, round handles sit where it meets each topic (drag
+    one around the topic's outline to move the end) and diamond handles shape it
+    (a curve's control points, an angled line's corners). Dragging the line
+    itself bends it."""
 
     def __init__(self, rel_oid: str, src: QRectF, dst: QRectF, color: QColor, selected: bool,
-                 style: str = "curved", controls=(None, None)):
+                 style: str = "curved", controls=(None, None), ends=(None, None)):
         super().__init__()
         self.rel_oid = rel_oid
         self.color = color
         self.src, self.dst = QRectF(src), QRectF(dst)
         self.style = style if style in ("curved", "angled", "straight") else "curved"
         self.selected = False
-        self.handles: list = []
+        self._ctrl = [controls[0], controls[1]]     # stored offsets, None = automatic
+        self._end = [ends[0], ends[1]]
+        self.handles: list = []      # (kind 'end' | 'ctrl', end index, scene point)
         self.guides: list = []
         self._bounds = QRectF()
         self.setZValue(4)
-        auto = auto_controls(self.src, self.dst, self.style)
-        c0 = self.src.center() + QPointF(*controls[0]) if controls[0] else auto[0]
-        c1 = self.dst.center() + QPointF(*controls[1]) if controls[1] else auto[1]
-        self.set_controls(c0, c1)
+        self._update()
         self.set_selected(selected)
 
     # ------------------------------------------------------------ geometry
-    def set_controls(self, c0: QPointF, c1: QPointF) -> None:
+    def _rects(self):
+        return self.src.adjusted(-3, -3, 3, 3), self.dst.adjusted(-4, -4, 4, 4)
+
+    def _update(self) -> None:
         self.prepareGeometryChange()
-        self.c0, self.c1 = QPointF(c0), QPointF(c1)
-        s_rect, d_rect = self.src.adjusted(-3, -3, 3, 3), self.dst.adjusted(-4, -4, 4, 4)
+        s_rect, d_rect = self._rects()
         sc, dc = self.src.center(), self.dst.center()
+        pin0 = _border_point(s_rect, sc + QPointF(*self._end[0])) if self._end[0] else None
+        pin1 = _border_point(d_rect, dc + QPointF(*self._end[1])) if self._end[1] else None
+        reach = max(40.0, min(160.0, _dist(pin0 or sc, pin1 or dc) * 0.35))
         if self.style == "angled":
-            # right angles only: leave each topic straight toward its control point,
-            # turn at the corners (the handles) and meet in between
-            p0, a, h0 = _ortho_end(s_rect, c0, dc)
-            p1, b, h1 = _ortho_end(d_rect, c1, sc)
+            reach = 22.0         # a short square stub; the corners do the rest
+        auto = auto_controls(self.src, self.dst, self.style)
+
+        def control(i, center, pin, rect):
+            if self._ctrl[i] is not None:
+                return center + QPointF(*self._ctrl[i])
+            if pin is not None:          # leave a pinned end square to its side
+                return pin + _side_normal(rect, pin) * reach
+            return auto[i]
+
+        c0, c1 = control(0, sc, pin0, s_rect), control(1, dc, pin1, d_rect)
+        self.c0, self.c1 = c0, c1
+        ctrl_handles, self.guides = [], []
+        if self.style == "angled":
+            # right angles only: leave each topic square to its side, turn at the
+            # corners (the diamond handles) and meet in between
+            if pin0 is not None:
+                p0 = pin0
+                a, h0 = _pinned_corner(s_rect, p0, c0)
+            else:
+                p0, a, h0 = _ortho_end(s_rect, c0, dc)
+            if pin1 is not None:
+                p1 = pin1
+                b, h1 = _pinned_corner(d_rect, p1, c1)
+            else:
+                p1, b, h1 = _ortho_end(d_rect, c1, sc)
             pts = [p0, a]
             if h0 and h1:
                 ym = (a.y() + b.y()) / 2
@@ -673,74 +731,91 @@ class RelationshipItem(QGraphicsPathItem):
             for q in pts[1:]:
                 path.lineTo(q)
             before = pts[-2] if len(pts) > 1 else p0
-            self.handles, self.guides = [a, b], []
+            ctrl_handles = [a, b]
+        elif self.style == "curved":
+            p0 = pin0 or edge_point(s_rect, c0 if _dist(c0, sc) > 1 else dc)
+            p1 = pin1 or edge_point(d_rect, c1 if _dist(c1, dc) > 1 else sc)
+            path = QPainterPath(p0)
+            path.cubicTo(c0, c1, p1)
+            before = c1 if _dist(c1, p1) > 2 else (c0 if _dist(c0, p1) > 2 else p0)
+            ctrl_handles, self.guides = [c0, c1], [(p0, c0), (p1, c1)]
         else:
-            p0 = edge_point(s_rect, c0 if _dist(c0, sc) > 1 else dc)
-            p1 = edge_point(d_rect, c1 if _dist(c1, dc) > 1 else sc)
-            if self.style == "curved":
-                path = QPainterPath(p0)
-                path.cubicTo(c0, c1, p1)
-                before = c1 if _dist(c1, p1) > 2 else (c0 if _dist(c0, p1) > 2 else p0)
-                self.handles, self.guides = [c0, c1], [(p0, c0), (p1, c1)]
-            else:
-                # a straight line never runs through its own topics: an end whose
-                # control point faces away turns to face the other topic
-                if _enters(self.src, p0, p1):
-                    p0 = edge_point(s_rect, dc)
-                if _enters(self.dst, p1, p0):
-                    p1 = edge_point(d_rect, p0 if not d_rect.contains(p0) else sc)
-                if _enters(self.src, p0, p1):
-                    p0 = edge_point(s_rect, p1 if not s_rect.contains(p1) else dc)
-                path = QPainterPath(p0)
-                path.lineTo(p1)
-                before = p0
-                self.handles, self.guides = [p0, p1], []
+            # straight: unpinned ends face the other topic (or its pinned end)
+            p0, p1 = pin0, pin1
+            if p0 is None and p1 is None:
+                p0, p1 = edge_point(s_rect, dc), edge_point(d_rect, sc)
+            elif p0 is None:
+                p0 = edge_point(s_rect, p1 if not s_rect.contains(p1) else dc)
+            elif p1 is None:
+                p1 = edge_point(d_rect, p0 if not d_rect.contains(p0) else sc)
+            path = QPainterPath(p0)
+            path.lineTo(p1)
+            before = p0
         self.p0, self.p1 = p0, p1
+        self.handles = [("end", 0, p0), ("end", 1, p1)] + \
+                       [("ctrl", i, q) for i, q in enumerate(ctrl_handles)]
         self.setPath(path)
         self.arrow = _arrow_head(p1, math.atan2(p1.y() - before.y(), p1.x() - before.x()))
         r = path.boundingRect()
-        for h in self.handles:
+        for _k, _i, h in self.handles:
             r = r.united(QRectF(h.x() - 8, h.y() - 8, 16, 16))
         self._bounds = r.adjusted(-12, -12, 12, 12)
         self.update()
 
-    def control_offsets(self) -> tuple:
-        """The control points as offsets from each end's topic centre (what gets saved)."""
-        a = self.c0 - self.src.center()
-        b = self.c1 - self.dst.center()
-        return (a.x(), a.y()), (b.x(), b.y())
+    def set_controls(self, c0: QPointF, c1: QPointF) -> None:
+        """Fix both control points at these scene positions."""
+        self._ctrl = [(c0.x() - self.src.center().x(), c0.y() - self.src.center().y()),
+                      (c1.x() - self.dst.center().x(), c1.y() - self.dst.center().y())]
+        self._update()
 
-    def handle_at(self, pos: QPointF, tolerance: float) -> int | None:
+    def control_offsets(self) -> tuple:
+        """Stored control points (offsets from each topic's centre; None = automatic)."""
+        return tuple(self._ctrl)
+
+    def end_offsets(self) -> tuple:
+        """Pinned end points (offsets from each topic's centre; None = automatic)."""
+        return tuple(self._end)
+
+    def handle_pos(self, kind: str, index: int) -> QPointF | None:
+        return next((QPointF(h) for k, i, h in self.handles if k == kind and i == index), None)
+
+    def handle_at(self, pos: QPointF, tolerance: float):
+        """(kind, index) of the handle under ``pos``, if the relationship is selected."""
         if not self.selected:
             return None
         best = None
-        for i, h in enumerate(self.handles):
+        for kind, i, h in self.handles:
             d = _dist(h, pos)
             if d <= tolerance and (best is None or d < best[0]):
-                best = (d, i)
-        return best[1] if best else None
+                best = (d, kind, i)
+        return best[1:] if best else None
 
-    def drag_handle(self, index: int, pos: QPointF, snap: float = 0.0) -> None:
-        if self.style == "straight":
-            # slide the end around its topic, keeping the control point's distance
-            center = (self.src if index == 0 else self.dst).center()
-            cur = self.c0 if index == 0 else self.c1
-            v = pos - center
-            length = math.hypot(v.x(), v.y())
-            if length < 1:
-                return
-            new = center + v * (max(_dist(cur, center), 40.0) / length)
-        else:
-            new = QPointF(pos)
-            if self.style == "angled" and snap > 0:
-                # line the corner up with its topic and the other corner: right angles come easily
-                own = (self.src if index == 0 else self.dst).center()
-                other = self.handles[1 - index]
-                for q in (own, other):
-                    if abs(new.x() - q.x()) < snap:
-                        new.setX(q.x())
-                    if abs(new.y() - q.y()) < snap:
-                        new.setY(q.y())
+    def drag_handle(self, kind: str, index: int, pos: QPointF, snap: float = 0.0) -> None:
+        if kind == "end":
+            # move where the line meets the topic: anywhere on its outline,
+            # snapping to the middle of a side
+            rect = self._rects()[index]
+            q = _border_point(rect, pos)
+            if snap > 0:
+                mids = [QPointF(rect.center().x(), rect.top()), QPointF(rect.center().x(), rect.bottom()),
+                        QPointF(rect.left(), rect.center().y()), QPointF(rect.right(), rect.center().y())]
+                q = next((m for m in mids if _dist(m, q) < snap * 2), q)
+            c = (self.src if index == 0 else self.dst).center()
+            self._end[index] = (q.x() - c.x(), q.y() - c.y())
+            self._update()
+            return
+        new = QPointF(pos)
+        if self.style == "angled" and snap > 0:
+            # line the corner up with its end and the other corner: right angles come easily
+            own = self.p0 if index == 0 else self.p1
+            other = self.handle_pos("ctrl", 1 - index)
+            for q in (own, other):
+                if q is None:
+                    continue
+                if abs(new.x() - q.x()) < snap:
+                    new.setX(q.x())
+                if abs(new.y() - q.y()) < snap:
+                    new.setY(q.y())
         if index == 0:
             self.set_controls(new, self.c1)
         else:
@@ -756,6 +831,7 @@ class RelationshipItem(QGraphicsPathItem):
     def set_selected(self, selected: bool) -> None:
         self.prepareGeometryChange()
         self.selected = selected
+        self.setZValue(50 if selected else 4)      # handles on the topic outline stay on top
         if selected:
             self.setCursor(Qt.SizeAllCursor)
         else:
@@ -768,7 +844,7 @@ class RelationshipItem(QGraphicsPathItem):
         stroker.setWidth(12)
         path = stroker.createStroke(self.path())
         if self.selected:
-            for h in self.handles:
+            for _k, _i, h in self.handles:
                 path.addEllipse(h, REL_HANDLE + 3, REL_HANDLE + 3)
         return path
 
@@ -800,12 +876,17 @@ class RelationshipItem(QGraphicsPathItem):
         p.setPen(QPen(guide, 1.0, Qt.DotLine))
         for a, b in self.guides:
             p.drawLine(a, b)
-        p.setPen(QPen(self.color, 1.4))
-        p.setBrush(QColor("white"))
         s = REL_HANDLE
-        for h in self.handles:
-            p.drawPolygon(QPolygonF([QPointF(h.x(), h.y() - s), QPointF(h.x() + s, h.y()),
-                                     QPointF(h.x(), h.y() + s), QPointF(h.x() - s, h.y())]))
+        for kind, _i, h in self.handles:
+            if kind == "end":          # round: where the line meets the topic
+                p.setPen(QPen(QColor("white"), 1.4))
+                p.setBrush(self.color)
+                p.drawEllipse(h, s - 0.5, s - 0.5)
+            else:                      # diamond: shapes the line
+                p.setPen(QPen(self.color, 1.4))
+                p.setBrush(QColor("white"))
+                p.drawPolygon(QPolygonF([QPointF(h.x(), h.y() - s), QPointF(h.x() + s, h.y()),
+                                         QPointF(h.x(), h.y() + s), QPointF(h.x() - s, h.y())]))
 
 
 class RelationshipPreview(QGraphicsPathItem):

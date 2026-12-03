@@ -534,9 +534,10 @@ def test_relationship_line_style_and_reshaping(app, sample_path):
     with ed.change("odd control points"):
         ed.doc.relationship(oid).set_controls((-300.0, 5.0), (-120.0, 400.0))
     it = item()
-    for i, h in enumerate(it.handles):             # the line runs between its end handles
-        e = it.path().elementAt(i)
+    for i in (0, 1):                               # the line runs between its end handles
+        e, h = it.path().elementAt(i), it.handle_pos("end", i)
         assert abs(e.x - h.x()) < 0.01 and abs(e.y - h.y()) < 0.01
+    assert it.handle_pos("ctrl", 0) is None, "a straight line has nothing to bend"
     ed.undo()
     ed.select_relationship(oid)
     ed.set_relationship_line_shape("curved")
@@ -549,7 +550,7 @@ def test_relationship_line_style_and_reshaping(app, sample_path):
     # drag the first handle
     assert rel().control(0) is None
     it = item()
-    start, src_c = QPointF(it.handles[0]), it.src.center()
+    start, src_c = it.handle_pos("ctrl", 0), it.src.center()
     _mouse(ed.view, QEvent.MouseMove, start, Qt.NoButton)
     _mouse(ed.view, QEvent.MouseButtonPress, start, Qt.LeftButton)
     _mouse(ed.view, QEvent.MouseMove, start + QPointF(10, 30), Qt.LeftButton)
@@ -572,10 +573,33 @@ def test_relationship_line_style_and_reshaping(app, sample_path):
     for (bx, by), (ax, ay) in zip(before, after):
         assert abs(ax - bx) < 2 and abs((ay - by) - 60) < 3      # 45 * 4/3
 
+    # drag the target end to another part of its topic: it stays on the outline
+    it = item()
+    dst = it.dst
+    start = it.handle_pos("end", 1)
+    goal = QPointF(dst.right() + 30, dst.center().y() + 3)     # right of the topic, near its middle
+    _mouse(ed.view, QEvent.MouseButtonPress, start, Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseMove, start + QPointF(5, 5), Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseMove, goal, Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseButtonRelease, goal, Qt.NoButton)
+    e1 = rel().end_point(1)
+    assert e1 is not None and abs(e1[0] - (dst.width() / 2 + 4)) < 1 and abs(e1[1]) < 1,         "snapped to the middle of the right side"
+    it = item()
+    last = it.path().elementAt(it.path().elementCount() - 1)
+    assert abs(last.x - (dst.right() + 4)) < 1 and abs(last.y - dst.center().y()) < 1
+    assert rel().control(0) is not None, "moving an end keeps the shape"
+    for style in ("angled", "straight"):           # a pinned end holds in every line style
+        ed.set_connector_style(style)
+        it = item()
+        h = it.handle_pos("end", 1)
+        assert abs(h.x() - (dst.right() + 4)) < 1 and abs(h.y() - dst.center().y()) < 1
+    ed.set_connector_style("curved")
+    ed.select_relationship(oid)
+
     ed.reset_relationship_shape()
-    assert rel().control(0) is None and rel().control(1) is None
+    assert rel().control(0) is None and rel().control(1) is None and rel().end_point(1) is None
     ed.undo()
-    assert ed.doc.relationship(oid).control(0) is not None
+    assert ed.doc.relationship(oid).control(0) is not None and ed.doc.relationship(oid).end_point(1)
     ed.close()
 
 
