@@ -23,13 +23,21 @@ DEFAULT_PREFIXES = {
 
 XSI_TYPE = "{%s}type" % XSI_NS
 
-# Canonical order of the child elements of <ap:Topic>.  New elements are
-# inserted according to this order; existing elements are never moved.
+# Canonical order of the child elements of <ap:Topic>, following MindManager's
+# schema (the xsd files inside every .mmap).  New elements are inserted according
+# to this order; existing elements are never moved.  "Callouts", "Boundary",
+# "Image" and "Attachments" are names older OpenMMap versions wrote.
 TOPIC_ORDER = [
-    "SubTopics", "FloatingTopics", "Callouts", "Text", "Offset", "NotesGroup",
-    "Hyperlink", "IconsGroup", "Task", "TextLabels", "Image", "Attachments",
-    "Boundary", "TopicViewGroup",
+    "SubTopics", "FloatingTopics", "Callouts", "OneBoundary", "Boundary", "OneImage", "Image",
+    "TopicViewGroup", "Text", "Color", "NotesGroup", "Offset", "IconsGroup", "SubTopicShape",
+    "TopicLayout", "SubTopicsShape", "Hyperlink", "Task", "Attachments", "AttachmentGroup",
+    "TextLabels",
 ]
+RELATIONSHIP_ORDER = [
+    "ConnectionGroup", "FloatingTopics", "RelationshipViewGroup", "Color", "LineStyle", "AutoRoute",
+    "RelationshipLineShape",
+]
+MM = 96.0 / 25.4                       # screen pixels per millimetre (MindManager stores mm)
 MAP_ORDER = ["OneTopic", "Relationships"]
 
 

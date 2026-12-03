@@ -432,6 +432,25 @@ def qicon(kind: str, value=None, size: int = 18) -> QIcon:
     return QIcon(icon_pixmap(kind, value, size))
 
 
+def missing_image(size: tuple[float, float] | None = None) -> QPixmap:
+    """Stand-in for a picture whose data is missing or cannot be decoded, so the
+    topic shows that a picture belongs there instead of an empty box."""
+    w, h = size if size and size[0] > 4 and size[1] > 4 else (96.0, 64.0)
+    w, h = max(24, min(int(w), 600)), max(18, min(int(h), 600))
+    pm = QPixmap(w * 2, h * 2)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(QColor("#f3f4f6"))
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor("#9ca3af"), 1, Qt.DashLine))
+    p.setBrush(Qt.NoBrush)
+    p.drawRect(QRectF(0.5, 0.5, w - 1, h - 1))
+    g = min(22.0, w - 6, h - 6)
+    _picture_glyph(p, QRectF((w - g) / 2, (h - g) / 2, g, g))
+    p.end()
+    return pm
+
+
 def app_icon() -> QIcon:
     """A small original mind-map glyph used as the window icon."""
     icon = QIcon()

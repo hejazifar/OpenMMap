@@ -13,7 +13,9 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLi
 
 from .. import converters
 from ..model import MapDocument, assign_sides
+from ..ns import new_oid
 from .canvas import MapScene, MapView
+from . import icons
 from .icons import icon_group
 from .items import InlineEditor
 from .layout import CONNECTOR_STYLES, LAYOUTS, PICTURE_LIMIT, PICTURE_MAX, LayoutEngine
@@ -190,14 +192,18 @@ class MapEditor(QWidget):
         self.history.mark_saved()
         self.modifiedChanged.emit(False)
 
-    def _load_image(self, uri: str):
+    def _load_image(self, t):
+        """The topic's picture as a pixmap (cached), or a placeholder when the data
+        is missing or in a format Qt cannot read (EMF/WMF, say)."""
+        uri = t.image_uri
+        if uri is None:
+            return None
         if uri not in self._image_cache:
-            data = self.doc.get_part(uri)
+            data = t.image_bytes()
             pm = QPixmap()
-            if data and pm.loadFromData(data):
-                self._image_cache[uri] = pm
-            else:
-                self._image_cache[uri] = None
+            if not (data and pm.loadFromData(data)):
+                pm = icons.missing_image(t.image_size)
+            self._image_cache[uri] = pm
         return self._image_cache[uri]
 
     def rebuild(self) -> None:
@@ -377,19 +383,19 @@ class MapEditor(QWidget):
             r = sum(1 for v in sides.values() if v > 0)
             side = 1 if r <= len(sides) - r else -1
         new = self.doc.insert_topic(root, text)
-        new_oid = new.oid
-        sides[new_oid] = side
+        nid = new.oid
+        sides[nid] = side
         right, left = self._visual_main_lists(sides)
         group = right if side > 0 else left
-        group[:] = [t for t in group if t.oid != new_oid]
-        new = self.doc.topic(new_oid)
+        group[:] = [t for t in group if t.oid != nid]
+        new = self.doc.topic(nid)
         if ref is None:
             group.insert(0 if at_top else len(group), new)
         else:
             idx = next((i for i, t in enumerate(group) if t.oid == ref.oid), len(group) - 1)
             group.insert(idx + 1 if below else idx, new)
         self.doc.arrange_main_topics(right, left)
-        return new_oid
+        return nid
 
     def _new_child(self, parent, first: bool = False, text: str | None = None) -> str:
         """Create a subtopic of ``parent`` (inside an open change()) and return its id."""
@@ -740,7 +746,7 @@ class MapEditor(QWidget):
         sizes = {}
         for t in topics:
             cur = self.image_display_size(t)
-            pm = self._load_image(t.image_uri)
+            pm = self._load_image(t)
             if cur and cur[0] > 0:
                 ratio = cur[1] / cur[0]
             elif pm is not None and pm.width() > 0:
@@ -833,11 +839,51 @@ class MapEditor(QWidget):
             t.set_notes(html if plain.strip() or "<img" in html else "", plain)
 
     def toggle_boundary(self) -> None:
+        """Add or remove a boundary.
+
+        One topic gets a boundary around its branch. Several subtopics of the same
+        topic get one boundary around all of them, together with any siblings
+        between them. If every selected topic already has a boundary, the
+        boundaries are removed (a shared one as a whole)."""
         topics = self.selected_topics()
         if not topics:
             return
-        value = not all(t.has_boundary for t in topics)
-        self._apply("Boundary", lambda t: setattr(t, "has_boundary", value), topics)
+        if all(t.has_boundary for t in topics):
+            doomed = {}
+            for t in topics:
+                doomed[t.oid] = t
+                gid = t.boundary_group
+                if gid and t.parent is not None:
+                    doomed.update((s.oid, s) for s in t.siblings() if s.boundary_group == gid)
+            self._apply("Remove boundary", lambda t: setattr(t, "has_boundary", False), list(doomed.values()))
+            return
+        nodes = self.layout.by_oid if self.layout else {}
+        by_branch: dict = {}
+        for t in topics:
+            node = nodes.get(t.oid)
+            if t.kind == "child" and t.parent is not None and node is not None and node.depth > 0:
+                key = (t.parent.oid, node.side)
+            else:
+                key = ("own", t.oid)
+            by_branch.setdefault(key, []).append(t)
+        plan: dict = {}      # oid -> boundary group id (None: the topic's own boundary)
+        for key, group in by_branch.items():
+            if len(group) == 1:
+                plan[group[0].oid] = None
+                continue
+            siblings = group[0].parent.children
+            idx = [siblings.index(t) for t in group]
+            side = key[1]
+            gid = new_oid()
+            for s in siblings[min(idx):max(idx) + 1]:
+                n = nodes.get(s.oid)
+                if n is not None and n.side == side:
+                    plan[s.oid] = gid
+        with self.change("Boundary"):
+            for oid, gid in plan.items():
+                t = self.doc.topic(oid)
+                t.has_boundary = False
+                t.set_boundary(gid)
 
     def insert_image(self, path: str) -> None:
         img = QImage(path)
@@ -964,6 +1010,32 @@ class MapEditor(QWidget):
         self.scene.hide_rel_preview()
         self.scene.update()
         self.statusMessage.emit("")
+
+    def set_relationship_controls(self, oid: str, c0, c1, label: str = "Reshape relationship") -> None:
+        """Save a relationship's control points (pixel offsets from its topics' centres)."""
+        if self.doc.relationship(oid) is None:
+            return
+        with self.change(label):
+            self.doc.relationship(oid).set_controls(c0, c1)
+        self.select_relationship(oid)
+
+    def reset_relationship_shape(self) -> None:
+        """Let the selected relationship route itself again."""
+        if self.selected_rel:
+            self.set_relationship_controls(self.selected_rel, None, None, "Reset relationship shape")
+
+    def relationship_line_shape(self) -> str | None:
+        rel = self.doc.relationship(self.selected_rel) if self.selected_rel else None
+        return rel.line_shape if rel is not None else None
+
+    def set_relationship_line_shape(self, shape: str | None) -> None:
+        """Give the selected relationship its own line shape, or None to follow the branch lines."""
+        oid = self.selected_rel
+        if not oid or self.doc.relationship(oid) is None:
+            return
+        with self.change("Relationship line shape"):
+            self.doc.relationship(oid).line_shape = shape
+        self.select_relationship(oid)
 
     # ================================================================ drag & drop
     def begin_drag(self, oid: str, scene_pos: QPointF) -> bool:

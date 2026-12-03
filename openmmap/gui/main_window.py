@@ -46,8 +46,10 @@ toward the parent = parent topic, across = topic before / after</td></tr>
 <tr><td><b>Ctrl+K</b></td><td>Hyperlink</td></tr>
 <tr><td><b>Ctrl+T</b></td><td>Edit notes</td></tr>
 <tr><td><b>Ctrl+Shift+R</b></td><td>Relationship (dashed arrow): click the first topic, then the second
-(or select two topics first)</td></tr>
-<tr><td><b>Ctrl+Shift+B</b></td><td>Boundary</td></tr>
+(or select two topics first). Click a relationship to show its handles: drag a handle or the
+line itself to reshape it; right-click it for its line shape</td></tr>
+<tr><td><b>Ctrl+Shift+B</b></td><td>Boundary around the selected topic; with several subtopics selected,
+one boundary around all of them</td></tr>
 <tr><td><b>Ctrl+X / C / V</b></td><td>Cut / copy / paste topics (text outlines paste as topics;
 a screenshot pastes as a picture topic)</td></tr>
 <tr><td><b>Ctrl+Shift+V</b></td><td>Paste the clipboard image inside the selected topic</td></tr>
@@ -209,7 +211,8 @@ class MainWindow(QMainWindow):
         A("relationship", "&Relationship", E(lambda e: e.start_relationship()), "Ctrl+Shift+R", True,
           "Connect two topics with a dashed relationship arrow: click the first topic, then the second",
           icon=icons.qicon("relationship"))
-        A("boundary", "Bo&undary", E(lambda e: e.toggle_boundary()), "Ctrl+Shift+B", True)
+        A("boundary", "Bo&undary", E(lambda e: e.toggle_boundary()), "Ctrl+Shift+B", True,
+          "Draw a boundary around the selected topic, or one boundary around several selected subtopics")
         A("hyperlink", "&Hyperlink…", self.edit_hyperlink, "Ctrl+K", True)
         A("notes", "&Notes", self._focus_notes, "Ctrl+T", True)
         A("image", "&Image in topic…", self.insert_image)
@@ -359,6 +362,20 @@ class MainWindow(QMainWindow):
     def _lines_menu(self, menu: QMenu) -> None:
         for key in CONNECTOR_STYLES:
             menu.addAction(self.acts[f"conn_{key}"])
+
+    def _rel_shape_menu(self, menu: QMenu) -> None:
+        """Line shape of the selected relationship: its own, or the same as the branch lines."""
+        ed = self.editor()
+        current = ed.relationship_line_shape() if ed is not None else None
+        group = QActionGroup(menu)
+        choices = [(None, "Same as branch lines")] + list(CONNECTOR_STYLES.items())
+        for key, label in choices:
+            act = menu.addAction(label, self._ed(lambda e, k=key: e.set_relationship_line_shape(k)))
+            act.setCheckable(True)
+            act.setChecked(key == current)
+            group.addAction(act)
+            if key is None:
+                menu.addSeparator()
 
     def _priority_menu(self, menu: QMenu) -> None:
         menu.addAction(self.acts["prio_none"])
@@ -797,6 +814,9 @@ class MainWindow(QMainWindow):
             s = m.addMenu("Sort subtopics")
             s.addActions([a["sort_az"], a["sort_za"], a["sort_prio"], a["sort_due"]])
         elif kind == "relationship":
+            self._rel_shape_menu(m.addMenu("Line shape"))
+            m.addAction("Reset shape", self._ed(lambda e: e.reset_relationship_shape()))
+            m.addSeparator()
             m.addAction(a["delete"])
         else:
             ed = self.editor()

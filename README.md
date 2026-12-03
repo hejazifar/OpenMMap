@@ -35,14 +35,19 @@ You can also install it as a package with `pip install .`, which adds an `openmm
 - Hover over any topic to get a blue **+** on each side. The new topic lands where you click: toward the
   subtopics adds a subtopic, toward the parent adds a parent topic, and the other two add a topic
   before or after it.
-- Relationships: dashed curved arrows between any two topics. Click **Relationship**, then the first
-  topic, then the second; a dashed line follows the pointer while you choose.
-- Boundaries around branches
+- Relationships: dashed arrows between any two topics. Click **Relationship**, then the first topic,
+  then the second; a dashed line follows the pointer while you choose. They use the same line style as
+  the branches (curved, angled or straight), or their own (right-click → **Line shape**). Click a
+  relationship to show its diamond handles, then drag a handle or the line itself to reshape it;
+  **Reset shape** on the right-click menu goes back to the automatic route.
+- Boundaries around a branch, or one boundary around several selected subtopics (select them, then
+  **Boundary**)
 - Collapse and expand with the − button that sits on the branch line where it splits (always visible;
   a collapsed branch shows its child count there); show 1–5 levels; expand or collapse all; show a
   single branch on its own
 - Picture topics: paste a screenshot (Ctrl+V), drop an image file, or use **Insert → Picture topic** to
-  add a subtopic that is just the picture, with no box. Resize it in the properties panel.
+  add a subtopic that is just the picture, with no box. Resize it in the properties panel. Pictures in
+  maps made with MindManager are shown at the size they were given there.
 - Drag and drop to re-parent or reorder topics, move main topics to the other side, or drop on empty
   space to make a floating topic
 - Cut, copy and paste whole branches, including their images, between maps. Pasting an indented text or
@@ -108,10 +113,17 @@ attachments. The XML vocabulary handled here is the publicly observed MindManage
 and related elements.
 
 Reading and round-tripping are designed to be safe. Elements and attributes that OpenMMap does not model
-are left exactly where they were. **Creating** some newer kinds of element is best-effort: boundaries,
-attachments, image metadata, and the names of some stock icons were inferred from public descriptions of
-the format and have not been checked against every MindManager version. If a map edited here behaves
+are left exactly where they were. Pictures, boundaries and relationship shapes are written the way the
+schema says: MindManager ships its XML schema inside every map, in the `xsd/` folder. Picture sizes and
+relationship control points are stored in millimetres, as MindManager does. Other new elements, such as attachments and the
+names of some stock icons, are still best-effort: they were inferred from public descriptions of the
+format and have not been checked against every MindManager version. If a map edited here behaves
 unexpectedly in MindManager, please open an issue and attach a small sample file.
+
+MindManager has no boundary around several sibling topics. When you draw one in OpenMMap, each of those
+topics gets an ordinary boundary, tagged with a shared group id in a `<cor:Custom>` element (the
+schema's extension point). OpenMMap draws them as one boundary; MindManager shows one boundary around
+each topic.
 
 ## Project layout
 

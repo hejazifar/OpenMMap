@@ -217,7 +217,7 @@ class LayoutEngine:
         pm = None
         img_w = img_h = 0.0
         if t.image_uri:
-            pm = self.image_loader(t.image_uri)
+            pm = self.image_loader(t)
             if pm is None or pm.isNull():
                 pm = None
         node.pixmap = pm
@@ -227,7 +227,8 @@ class LayoutEngine:
         if pm is not None:
             size = t.image_size
             stored = bool(size and size[0] > 1 and size[1] > 1)
-            img_w, img_h = size if stored else (float(pm.width()), float(pm.height()))
+            dpr = pm.devicePixelRatio() or 1.0
+            img_w, img_h = size if stored else (pm.width() / dpr, pm.height() / dpr)
             if image_only:
                 cap = PICTURE_LIMIT if stored else PICTURE_MAX
             else:

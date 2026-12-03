@@ -12,6 +12,26 @@ from .layout import LayoutResult, subtree_rect
 from .style import THEMES, DEFAULT_THEME
 
 
+def boundary_groups(nodes) -> list:
+    """Visible topics with a boundary, grouped by the boundary they are drawn in.
+
+    A topic's own boundary encloses its branch. Siblings that share a boundary
+    group id (several subtopics boxed together) form one boundary around all of
+    them; members on the other side of the central topic get their own."""
+    groups: dict = {}
+    for n in nodes:
+        t = n.topic
+        if not t.has_boundary:
+            continue
+        gid = t.boundary_group
+        if gid and n.parent is not None and n.depth > 0:
+            key = ("group", n.parent.oid, n.side, gid)
+        else:
+            key = ("topic", n.oid)
+        groups.setdefault(key, []).append(n)
+    return list(groups.values())
+
+
 class MapScene(QGraphicsScene):
     def __init__(self, editor):
         super().__init__()
@@ -41,20 +61,22 @@ class MapScene(QGraphicsScene):
         self.theme = theme
         self.setBackgroundBrush(QColor(theme.background))
 
-        for n in result.nodes:
-            if n.topic.has_boundary:
-                r = subtree_rect(n).adjusted(-12, -10, 12, 10)
-                path = QPainterPath()
-                path.addRoundedRect(r, 14, 14)
-                item = QGraphicsPathItem(path)
-                col = QColor(n.style.branch)
-                pen = QPen(col, 1.4, Qt.DashLine)
-                item.setPen(pen)
-                fill = QColor(col)
-                fill.setAlpha(22)
-                item.setBrush(fill)
-                item.setZValue(-3)
-                self.addItem(item)
+        for members in boundary_groups(result.nodes):
+            r = QRectF()
+            for n in members:
+                r = r.united(subtree_rect(n))
+            r = r.adjusted(-12, -10, 12, 10)
+            path = QPainterPath()
+            path.addRoundedRect(r, 14, 14)
+            item = QGraphicsPathItem(path)
+            col = QColor(members[0].style.branch)
+            pen = QPen(col, 1.4, Qt.DashLine)
+            item.setPen(pen)
+            fill = QColor(col)
+            fill.setAlpha(22)
+            item.setBrush(fill)
+            item.setZValue(-3)
+            self.addItem(item)
 
         for parent, child, kind in result.connectors:
             item = QGraphicsPathItem(connector_path(parent, child, kind, connector_style))
@@ -83,7 +105,8 @@ class MapScene(QGraphicsScene):
             a, b = self.topic_items.get(rel.source), self.topic_items.get(rel.target)
             if a is None or b is None:
                 continue
-            item = RelationshipItem(rel.oid, a.node.rect, b.node.rect, rel_color, rel.oid == rel_sel)
+            item = RelationshipItem(rel.oid, a.node.rect, b.node.rect, rel_color, rel.oid == rel_sel,
+                                    rel.line_shape or connector_style, (rel.control(0), rel.control(1)))
             self.addItem(item)
             self.rel_items[rel.oid] = item
 
@@ -113,8 +136,7 @@ class MapScene(QGraphicsScene):
         for oid, item in self.rel_items.items():
             s = oid == rel_sel
             if s != item.selected:
-                item.selected = s
-                item.update()
+                item.set_selected(s)
 
     def set_hits(self, hits) -> None:
         for oid, item in self.topic_items.items():
@@ -200,6 +222,7 @@ class MapView(QGraphicsView):
         self._moved = False
         self._suppress_double = False
         self._rubber: QRubberBand | None = None
+        self._rel_drag = None    # (relationship oid, handle index or None, start c0, start c1)
 
     # ------------------------------------------------------------ zoom
     def zoom(self) -> float:
@@ -238,6 +261,36 @@ class MapView(QGraphicsView):
                 return it
         return None
 
+    def _rel_handle_at(self, pos: QPoint):
+        """(item, handle index) when ``pos`` is on a handle of the selected relationship."""
+        item = self.editor.scene.rel_items.get(self.editor.selected_rel or "")
+        if item is None:
+            return None
+        index = item.handle_at(self.mapToScene(pos), 8.0 / max(self.zoom(), 0.01))
+        return None if index is None else (item, index)
+
+    def _drag_relationship(self, pos: QPoint) -> None:
+        oid, index, start0, start1 = self._rel_drag
+        item = self.editor.scene.rel_items.get(oid)
+        if item is None:
+            self._mode = None
+            return
+        if self._mode == "relpress":
+            if (pos - self._press_pos).manhattanLength() < QApplication.startDragDistance():
+                return
+            if item.style == "straight":     # nothing to bend; its ends have handles
+                self._mode = None
+                return
+            self._mode = "relbend"
+            start0, start1 = QPointF(item.c0), QPointF(item.c1)
+            self._rel_drag = (oid, None, start0, start1)
+        self._moved = True
+        scene_pos = self.mapToScene(pos)
+        if self._mode == "relhandle":
+            item.drag_handle(index, scene_pos, 6.0 / max(self.zoom(), 0.01))
+        else:
+            item.bend(start0, start1, scene_pos - self.mapToScene(self._press_pos))
+
     # ------------------------------------------------------------ mouse
     def mousePressEvent(self, event) -> None:
         ed = self.editor
@@ -258,6 +311,12 @@ class MapView(QGraphicsView):
             self.viewport().setCursor(Qt.ClosedHandCursor)
             return
         if event.button() == Qt.LeftButton:
+            grab = None if ed.pending_relationship else self._rel_handle_at(pos)
+            if grab is not None:       # reshape the selected relationship
+                item, index = grab
+                self._mode = "relhandle"
+                self._rel_drag = (item.rel_oid, index, QPointF(item.c0), QPointF(item.c1))
+                return
             if isinstance(hit, TopicItem):
                 if ed.pending_relationship:
                     ed.complete_relationship(hit.oid)
@@ -289,6 +348,8 @@ class MapView(QGraphicsView):
             rel = self._rel_at(pos)
             if rel is not None:
                 ed.select_relationship(rel.rel_oid)
+                self._mode = "relpress"        # dragging the line bends it
+                self._rel_drag = (rel.rel_oid, None, None, None)
                 return
             if ed.pending_relationship:
                 ed.cancel_relationship()
@@ -321,6 +382,9 @@ class MapView(QGraphicsView):
                 self._moved = True
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            return
+        if self._mode in ("relhandle", "relpress", "relbend"):
+            self._drag_relationship(pos)
             return
         if self._mode == "press":
             if (pos - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
@@ -362,6 +426,12 @@ class MapView(QGraphicsView):
             return
         if mode == "drag":
             self.editor.end_drag(self.mapToScene(pos))
+            return
+        if mode in ("relhandle", "relbend", "relpress"):
+            item = self.editor.scene.rel_items.get(self._rel_drag[0])
+            self._rel_drag = None
+            if mode != "relpress" and self._moved and item is not None:
+                self.editor.set_relationship_controls(item.rel_oid, *item.control_offsets())
             return
         if mode == "rubber" and self._rubber is not None:
             rect = self.mapToScene(self._rubber.geometry()).boundingRect()

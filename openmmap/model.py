@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import io
 import math
 import os
@@ -25,9 +26,9 @@ from typing import Iterator
 
 from . import notes as _notes
 from .ns import (
-    AP_NS, COR_NS, DLT_NS, PRI_NS, TOPIC_ORDER, XHTML_NS, XSI_NS, XSI_TYPE, DEFAULT_PREFIXES,
-    ap, argb_to_rgb, cor, ensure_child, fmt_bool, insert_ordered, local, new_oid,
-    parse_bool, register_prefixes, rgb_to_argb, scan_namespaces, xh,
+    AP_NS, COR_NS, DLT_NS, MM, PRI_NS, RELATIONSHIP_ORDER, TOPIC_ORDER, XHTML_NS, XSI_NS,
+    XSI_TYPE, DEFAULT_PREFIXES, ap, argb_to_rgb, cor, ensure_child, fmt_bool, insert_ordered, local,
+    new_oid, parse_bool, register_prefixes, rgb_to_argb, scan_namespaces, xh,
 )
 
 
@@ -38,6 +39,17 @@ class MapFormatError(Exception):
 DOCUMENT_XML = "Document.xml"
 CLIP_NS = "urn:openmmap:clipboard"
 MMARCH = "mmarch://"
+INLINE = "inline:"          # key prefix for pictures stored as base64 inside the XML
+# OpenMMap data kept in MindManager's extension element <cor:Custom Uri=... Index=...>,
+# which the schema allows on every object and which MindManager leaves alone.
+BOUNDARY_GROUP_URI = "urn:openmmap:boundary-group"
+LINE_SHAPES = {"curved": "urn:mindjet:Bezier", "angled": "urn:mindjet:Angled",
+               "straight": "urn:mindjet:Straight"}
+_IMAGE_ORDER = ["ImageViewGroup", "ImageData", "ImageSize", "AlternateImageData"]
+
+
+def _num(value: float) -> str:
+    return f"{value:.4f}"
 
 SHAPES = ("RoundedRectangle", "Rectangle", "Oval", "Capsule", "Hexagon", "Line", "None")
 IMAGE_TYPES = {
@@ -574,53 +586,96 @@ class Topic:
                 ET.SubElement(g, ap("TextLabel"), {"TextLabelName": name})
 
     # ------------------------------------------------------------ image
+    def _image_el(self) -> ET.Element | None:
+        """The topic's <ap:Image>. MindManager keeps it in <ap:OneImage>; earlier
+        OpenMMap builds wrote it directly under the topic."""
+        one = self.el.find(ap("OneImage"))
+        if one is not None:
+            img = one.find(ap("Image"))
+            if img is not None:
+                return img
+        return self.el.find(ap("Image"))
+
+    def _image_in_mm(self, img: ET.Element) -> bool:
+        """MindManager stores picture sizes in millimetres; old OpenMMap files used pixels."""
+        return all(c is not img for c in self.el)
+
     @property
     def image_uri(self) -> str | None:
-        img = self.el.find(ap("Image"))
+        """Key that identifies the topic's picture: its archive URI (mmarch://bin/...),
+        or 'inline:<hash>' for base64 data kept inside the XML."""
+        img = self._image_el()
         if img is None:
             return None
         for e in img.iter(cor("Uri")):
             if e.text and e.text.strip():
                 return e.text.strip()
+        b = img.find(".//" + cor("Base64"))
+        if b is not None and (b.text or "").strip():
+            return INLINE + hashlib.sha1(b.text.strip().encode("ascii", "ignore")).hexdigest()
         return None
+
+    def image_bytes(self) -> bytes | None:
+        """The picture's file data (PNG, JPEG, ...), or None if it is missing."""
+        uri = self.image_uri
+        if uri is None:
+            return None
+        if not uri.startswith(INLINE):
+            return self.doc.get_part(uri)
+        b = self._image_el().find(".//" + cor("Base64"))
+        try:
+            return base64.b64decode("".join((b.text or "").split()))
+        except (ValueError, TypeError):
+            return None
 
     @property
     def image_size(self) -> tuple[float, float] | None:
-        img = self.el.find(ap("Image"))
+        """Displayed size of the picture in pixels, if the file stores one."""
+        img = self._image_el()
         if img is None:
             return None
         sz = img.find(".//" + ap("ImageSize"))
         if sz is None:
             return None
         try:
-            return float(sz.get("Width", "0")), float(sz.get("Height", "0"))
+            w, h = float(sz.get("Width", "0")), float(sz.get("Height", "0"))
         except ValueError:
             return None
+        if self._image_in_mm(img):
+            w, h = round(w * MM, 2), round(h * MM, 2)
+        return w, h
 
     def set_image(self, data: bytes, ext: str, width: float | None = None,
                   height: float | None = None) -> None:
+        """Replace the topic's picture. ``width``/``height`` are pixels."""
         ext = ext.lower().lstrip(".")
         uri = self.doc.add_part(data, ext)
-        self._remove("Image")
-        img = self._ensure("Image")
+        self.remove_image()
+        one = self._ensure("OneImage")
+        img = ET.SubElement(one, ap("Image"), {"OId": new_oid()})
         d = ET.SubElement(img, ap("ImageData"), {"ImageType": IMAGE_TYPES.get(ext, "urn:mindjet:PngImage")})
         u = ET.SubElement(d, cor("Uri"))
         u.text = uri
         if width and height:
-            ET.SubElement(img, ap("ImageSize"), {"Width": f"{width:.2f}", "Height": f"{height:.2f}"})
+            self.set_image_size(width, height)
 
     def set_image_size(self, width: float, height: float) -> None:
-        """Change the displayed size of the topic's image (the picture data is unchanged)."""
-        img = self.el.find(ap("Image"))
+        """Change the displayed size (pixels) of the topic's picture; the picture data is unchanged."""
+        img = self._image_el()
         if img is None:
             return
-        sz = img.find(".//" + ap("ImageSize"))
+        if not self._image_in_mm(img):   # move an old-style image to where MindManager looks for it
+            self.el.remove(img)
+            self._ensure("OneImage").append(img)
+        sz = img.find(ap("ImageSize"))
         if sz is None:
-            sz = ET.SubElement(img, ap("ImageSize"))
-        sz.set("Width", f"{width:.2f}")
-        sz.set("Height", f"{height:.2f}")
+            sz = ET.Element(ap("ImageSize"))
+            insert_ordered(img, sz, _IMAGE_ORDER)
+        sz.set("Width", _num(width / MM))
+        sz.set("Height", _num(height / MM))
 
     def remove_image(self) -> None:
+        self._remove("OneImage")
         self._remove("Image")
 
     # ------------------------------------------------------------ attachments
@@ -656,16 +711,52 @@ class Topic:
             self.el.remove(g)
 
     # ------------------------------------------------------------ boundary
+    def _boundary_el(self) -> ET.Element | None:
+        """<ap:Boundary>, inside <ap:OneBoundary> (MindManager) or directly under the
+        topic (files from older OpenMMap versions)."""
+        one = self.el.find(ap("OneBoundary"))
+        if one is not None:
+            b = one.find(ap("Boundary"))
+            if b is not None:
+                return b
+        return self.el.find(ap("Boundary"))
+
     @property
     def has_boundary(self) -> bool:
-        return self.el.find(ap("Boundary")) is not None
+        return self._boundary_el() is not None
 
     @has_boundary.setter
     def has_boundary(self, value: bool) -> None:
         if value and not self.has_boundary:
-            self._ensure("Boundary")
+            ET.SubElement(self._ensure("OneBoundary"), ap("Boundary"), {"OId": new_oid()})
         elif not value:
+            self._remove("OneBoundary")
             self._remove("Boundary")
+
+    @property
+    def boundary_group(self) -> str | None:
+        """Id shared by sibling topics drawn inside one common boundary.
+
+        MindManager has no boundary around several siblings, so each of them keeps
+        an ordinary boundary (what MindManager shows) tagged with this id in a
+        <cor:Custom> element."""
+        b = self._boundary_el()
+        if b is None:
+            return None
+        tag = next((c for c in b.findall(cor("Custom")) if c.get("Uri") == BOUNDARY_GROUP_URI), None)
+        return tag.get("Group") if tag is not None else None
+
+    def set_boundary(self, group: str | None = None) -> None:
+        """Give the topic a boundary, optionally as a member of a sibling group."""
+        self.has_boundary = True
+        b = self._boundary_el()
+        for c in b.findall(cor("Custom")):
+            if c.get("Uri") == BOUNDARY_GROUP_URI:
+                b.remove(c)
+        if group:
+            used = {c.get("Index") for c in b.findall(cor("Custom"))}
+            index = next(str(i) for i in range(len(used) + 1) if str(i) not in used)
+            b.insert(0, ET.Element(cor("Custom"), {"Uri": BOUNDARY_GROUP_URI, "Index": index, "Group": group}))
 
 
 # =============================================================================
@@ -680,21 +771,27 @@ class Relationship:
     def oid(self) -> str:
         return self.el.get("OId", "")
 
-    def _ref(self, index: int) -> str | None:
+    def _group(self, index: int) -> ET.Element | None:
         groups = self.el.findall(ap("ConnectionGroup"))
-        chosen = None
         for g in groups:
             if g.get("Index") == str(index):
-                chosen = g
-                break
-        if chosen is None and len(groups) > index and all(g.get("Index") is None for g in groups):
-            chosen = groups[index]
+                return g
+        if len(groups) > index and all(g.get("Index") is None for g in groups):
+            return groups[index]
+        return None
+
+    def _ref(self, index: int) -> str | None:
+        chosen = self._group(index)
         if chosen is None:
             return None
         for e in chosen.iter():
             if e.get("OIdRef"):
                 return e.get("OIdRef")
         return None
+
+    def _connection(self, index: int) -> ET.Element | None:
+        g = self._group(index)
+        return g.find(ap("Connection")) if g is not None else None
 
     @property
     def source(self) -> str | None:
@@ -703,6 +800,70 @@ class Relationship:
     @property
     def target(self) -> str | None:
         return self._ref(1)
+
+    # The line's shape is set by two control points, one per end, each stored as an
+    # offset (CX, CY, millimetres) from the centre of that end's topic.
+    def control(self, index: int) -> tuple[float, float] | None:
+        """Control point of end ``index`` (0 source, 1 target) as a pixel offset from
+        that topic's centre, or None when the line is routed automatically."""
+        c = self._connection(index)
+        if c is None or c.get("CX") is None or c.get("CY") is None:
+            return None
+        try:
+            x, y = float(c.get("CX")), float(c.get("CY"))
+        except ValueError:
+            return None
+        if abs(x) < 1e-6 and abs(y) < 1e-6:
+            return None
+        return x * MM, y * MM
+
+    def set_controls(self, c0: tuple[float, float] | None, c1: tuple[float, float] | None) -> None:
+        """Store both control points (pixel offsets); None for both makes the line automatic again."""
+        for i, c in ((0, c0), (1, c1)):
+            con = self._connection(i)
+            if con is None:
+                continue
+            if c is None:
+                con.attrib.pop("CX", None)
+                con.attrib.pop("CY", None)
+            else:
+                con.set("CX", _num(c[0] / MM))
+                con.set("CY", _num(c[1] / MM))
+        auto = c0 is None and c1 is None
+        ar = self.el.find(ap("AutoRoute"))
+        if ar is None:
+            if auto:
+                return
+            ar = ET.Element(ap("AutoRoute"))
+            insert_ordered(self.el, ar, RELATIONSHIP_ORDER)
+        ar.set("AutoRouting", fmt_bool(auto))
+
+    @property
+    def line_shape(self) -> str | None:
+        """'curved', 'angled' or 'straight' when this relationship has its own line
+        shape; None when it follows the map's branch-line setting."""
+        e = self.el.find(ap("RelationshipLineShape"))
+        v = (e.get("LineShape") or "") if e is not None else ""
+        v = v.rsplit(":", 1)[-1].lower()
+        if v in ("bezier", "curved"):
+            return "curved"
+        if v == "straight":
+            return "straight"
+        if "angle" in v:         # Angled, RightAngle
+            return "angled"
+        return None
+
+    @line_shape.setter
+    def line_shape(self, value: str | None) -> None:
+        e = self.el.find(ap("RelationshipLineShape"))
+        if value is None:
+            if e is not None:
+                self.el.remove(e)
+            return
+        if e is None:
+            e = ET.Element(ap("RelationshipLineShape"))
+            insert_ordered(self.el, e, RELATIONSHIP_ORDER)
+        e.set("LineShape", LINE_SHAPES[value])
 
 
 # =============================================================================
@@ -1092,10 +1253,13 @@ class MapDocument:
                 self._added_parts.add(name)
         new_ids = []
         anchor = after
+        groups: dict = {}       # pasted boundary groups get fresh ids, apart from the originals
         for el in wrapper.findall(ap("Topic")):
             for e in el.iter():
                 if e.get("OId"):
                     e.set("OId", new_oid())
+                if e.tag == cor("Custom") and e.get("Uri") == BOUNDARY_GROUP_URI and e.get("Group"):
+                    e.set("Group", groups.setdefault(e.get("Group"), new_oid()))
             if kind == "child" and not parent.is_central:
                 off = el.find(ap("Offset"))
                 if off is not None:

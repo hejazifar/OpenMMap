@@ -451,6 +451,172 @@ def test_relationship_drawing(app, sample_path):
     ed.close()
 
 
+def test_mindmanager_pictures_are_drawn(app):
+    """Pictures saved by MindManager (<ap:OneImage>, size in mm) used to show as empty boxes."""
+    import io
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QImage
+    from openmmap.ns import MM
+
+    img = QImage(148, 39, QImage.Format_RGB32)
+    img.fill(QColor("#e05a47"))
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    img.save(buf, "PNG")
+    pic = ('<ap:Topic OId="{oid}"><ap:OneImage><ap:Image><ap:ImageData ImageType="urn:mindjet:PngImage">'
+           '<cor:Uri>mmarch://bin/{name}</cor:Uri></ap:ImageData><ap:ImageSize Width="{w}" Height="{h}"/>'
+           '</ap:Image></ap:OneImage><ap:Text PlainText=""/></ap:Topic>')
+    xml = ('<?xml version="1.0" encoding="UTF-8"?><ap:Map '
+           'xmlns:ap="http://schemas.mindjet.com/MindManager/Application/2003" '
+           'xmlns:cor="http://schemas.mindjet.com/MindManager/Core/2003"><ap:OneTopic><ap:Topic OId="C">'
+           '<ap:SubTopics>' + pic.format(oid="P", name="A.bin", w=39.158, h=10.319)
+           + pic.format(oid="Q", name="B.bin", w=20, h=10)
+           + '</ap:SubTopics><ap:Text PlainText="Root"/></ap:Topic></ap:OneTopic></ap:Map>')
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w") as z:
+        z.writestr("Document.xml", xml)
+        z.writestr("bin/A.bin", bytes(buf.data()))
+        z.writestr("bin/B.bin", b"not a picture Qt can read")
+    ed = MapEditor(MapDocument.from_bytes(raw.getvalue()))
+    ed.resize(1200, 800)
+    ed.show()
+    QApplication.processEvents()
+    good = ed.layout.by_oid["P"]
+    assert good.pixmap is not None and good.image_only
+    assert abs(good.image_rect.width() - 148) < 0.5 and abs(good.image_rect.height() - 39) < 0.5
+    bad = ed.layout.by_oid["Q"]
+    assert bad.pixmap is not None, "an unreadable picture gets a placeholder, not an empty box"
+    assert abs(bad.image_rect.width() - 20 * MM) < 0.5
+    ed.close()
+
+
+def _rel_between(ed, a_text, b_text):
+    a, b = _find(ed.doc, a_text), _find(ed.doc, b_text)
+    with ed.change("Insert relationship"):
+        ed.doc.add_relationship(a, b)
+    oid = ed.doc.relationships[-1].oid
+    ed.select_relationship(oid)
+    return oid
+
+
+def _free_point_on(ed, item):
+    """A point on the relationship line that is not covered by a topic."""
+    for i in range(20, 81, 5):
+        p = item.path().pointAtPercent(i / 100)
+        if ed.view._hit(ed.view.mapFromScene(p)) is None:
+            return p
+    raise AssertionError("no free point on the relationship line")
+
+
+def test_relationship_line_style_and_reshaping(app, sample_path):
+    from PySide6.QtCore import QEvent
+    ed = _open("map")
+    oid = _rel_between(ed, "Customer interviews", "Backend API")
+    rel = lambda: ed.doc.relationship(oid)          # noqa: E731
+    item = lambda: ed.scene.rel_items[oid]          # noqa: E731
+    assert item().style == "curved" and item().path().elementCount() == 4
+
+    # follows View > Branch lines unless the relationship has its own shape
+    def right_angles(path):
+        return all(abs(path.elementAt(i).x - path.elementAt(i + 1).x) < 0.01
+                   or abs(path.elementAt(i).y - path.elementAt(i + 1).y) < 0.01
+                   for i in range(path.elementCount() - 1))
+
+    ed.set_connector_style("angled")
+    assert item().style == "angled" and item().path().elementCount() >= 3
+    assert right_angles(item().path()), "an angled relationship uses right angles only"
+    with ed.change("odd control points"):            # also with control points made for a curve
+        ed.doc.relationship(oid).set_controls((-300.0, 5.0), (-120.0, 400.0))
+    assert right_angles(item().path())
+    ed.undo()
+    ed.set_connector_style("straight")
+    assert item().style == "straight" and item().path().elementCount() == 2
+    with ed.change("odd control points"):
+        ed.doc.relationship(oid).set_controls((-300.0, 5.0), (-120.0, 400.0))
+    it = item()
+    for i, h in enumerate(it.handles):             # the line runs between its end handles
+        e = it.path().elementAt(i)
+        assert abs(e.x - h.x()) < 0.01 and abs(e.y - h.y()) < 0.01
+    ed.undo()
+    ed.select_relationship(oid)
+    ed.set_relationship_line_shape("curved")
+    assert rel().line_shape == "curved" and item().style == "curved"
+    ed.set_relationship_line_shape(None)
+    assert item().style == "straight"
+    ed.set_connector_style("curved")
+    ed.select_relationship(oid)
+
+    # drag the first handle
+    assert rel().control(0) is None
+    it = item()
+    start, src_c = QPointF(it.handles[0]), it.src.center()
+    _mouse(ed.view, QEvent.MouseMove, start, Qt.NoButton)
+    _mouse(ed.view, QEvent.MouseButtonPress, start, Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseMove, start + QPointF(10, 30), Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseMove, start + QPointF(0, 60), Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseButtonRelease, start + QPointF(0, 60), Qt.NoButton)
+    c0 = rel().control(0)
+    want = start + QPointF(0, 60) - src_c
+    assert c0 is not None and abs(c0[0] - want.x()) < 2 and abs(c0[1] - want.y()) < 2
+    assert ed.selected_rel == oid and item().selected, "still selected after reshaping"
+
+    # drag the line itself: it bends, both control points move together
+    it = item()
+    before = it.control_offsets()
+    p = _free_point_on(ed, it)
+    _mouse(ed.view, QEvent.MouseButtonPress, p, Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseMove, p + QPointF(0, 20), Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseMove, p + QPointF(0, 45), Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseButtonRelease, p + QPointF(0, 45), Qt.NoButton)
+    after = (rel().control(0), rel().control(1))
+    for (bx, by), (ax, ay) in zip(before, after):
+        assert abs(ax - bx) < 2 and abs((ay - by) - 60) < 3      # 45 * 4/3
+
+    ed.reset_relationship_shape()
+    assert rel().control(0) is None and rel().control(1) is None
+    ed.undo()
+    assert ed.doc.relationship(oid).control(0) is not None
+    ed.close()
+
+
+def test_boundary_around_selected_subtopics(app, sample_path):
+    from PySide6.QtWidgets import QGraphicsPathItem
+    from openmmap.gui.canvas import boundary_groups
+
+    ed = _open("map")
+    design = _find(ed.doc, "Design")
+    ux, visual, proto = (c.oid for c in design.children)
+    ed.select([ux, proto])
+    ed.toggle_boundary()
+    kids = [ed.doc.topic(o) for o in (ux, visual, proto)]
+    gid = kids[0].boundary_group
+    assert gid and all(t.has_boundary and t.boundary_group == gid for t in kids), \
+        "one boundary around the selected subtopics and the one between them"
+    assert not ed.doc.topic(design.oid).has_boundary
+    group = next(g for g in boundary_groups(ed.layout.nodes) if g[0].topic.boundary_group == gid)
+    assert {n.oid for n in group} == {ux, visual, proto}
+    frames = [it for it in ed.scene.items() if type(it) is QGraphicsPathItem and it.zValue() == -3]
+    frame = next(f for f in frames if f.boundingRect().contains(ed.layout.by_oid[ux].rect))
+    for o in (visual, proto):
+        assert frame.boundingRect().contains(ed.layout.by_oid[o].rect)
+    assert not frame.boundingRect().contains(ed.layout.by_oid[design.oid].rect)
+
+    ed.select([visual])                     # removing it from one member removes the shared boundary
+    ed.toggle_boundary()
+    assert not any(ed.doc.topic(o).has_boundary for o in (ux, visual, proto))
+
+    ed.select([_find(ed.doc, "Research").oid])   # a single topic keeps its own boundary
+    ed.toggle_boundary()
+    research = _find(ed.doc, "Research")
+    assert research.has_boundary and research.boundary_group is None
+
+    a, b = _find(ed.doc, "UX flows").oid, _find(ed.doc, "Launch event").oid
+    ed.select([a, b])                       # different parents: a boundary each
+    ed.toggle_boundary()
+    assert all(ed.doc.topic(o).has_boundary and ed.doc.topic(o).boundary_group is None for o in (a, b))
+    ed.close()
+
+
 def test_main_window(app, sample_path, tmp_path):
     win = MainWindow()
     win.open_file(sample_path)

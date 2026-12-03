@@ -238,3 +238,127 @@ def test_freemind_roundtrip(doc, tmp_path):
     assert {t.text for t in d.root.children} == {"Main A", "Main B", "Floating"}
     assert d.main_sides()[next(t.oid for t in d.root.children if t.text == "Main B")] == -1
     assert len(d.relationships) == 1
+
+
+# A map laid out the way MindManager 20+ writes it: pictures in <ap:OneImage> with
+# sizes in millimetres, boundaries in <ap:OneBoundary>, relationship control points
+# as CX/CY (millimetres) on each <ap:Connection>.
+MM_STYLE = """<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<ap:Map xmlns:ap="http://schemas.mindjet.com/MindManager/Application/2003"
+        xmlns:cor="http://schemas.mindjet.com/MindManager/Core/2003"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <ap:OneTopic><ap:Topic OId="C">
+    <ap:SubTopics>
+      <ap:Topic OId="P">
+        <ap:OneImage><ap:Image OId="i1"><ap:ImageData ImageType="urn:mindjet:PngImage">
+          <cor:Uri xsi:nil="false">mmarch://bin/6A1C.bin</cor:Uri></ap:ImageData>
+          <ap:ImageSize Width="39.15833282470703125" Height="10.31874942779541015625"/></ap:Image></ap:OneImage>
+        <ap:Text PlainText=""/>
+      </ap:Topic>
+      <ap:Topic OId="B"><ap:OneBoundary><ap:Boundary OId="b1"/></ap:OneBoundary><ap:Text PlainText="Boxed"/></ap:Topic>
+      <ap:Topic OId="X">
+        <ap:OneImage><ap:Image><ap:ImageData><cor:Base64>SU5MSU5F</cor:Base64></ap:ImageData></ap:Image></ap:OneImage>
+        <ap:Text PlainText="Inline picture"/>
+      </ap:Topic>
+      <ap:Topic OId="L">
+        <ap:Text PlainText="Old OpenMMap picture"/>
+        <ap:Image><ap:ImageData><cor:Uri>mmarch://bin/old.png</cor:Uri></ap:ImageData>
+          <ap:ImageSize Width="120.00" Height="80.00"/></ap:Image>
+        <ap:Boundary/>
+      </ap:Topic>
+    </ap:SubTopics>
+    <ap:Text PlainText="Root"/>
+  </ap:Topic></ap:OneTopic>
+  <ap:Relationships>
+    <ap:Relationship OId="R">
+      <ap:ConnectionGroup Index="0"><ap:Connection CX="10" CY="-5" EndPointCX="0." EndPointCY="0.">
+        <ap:ObjectReference OIdRef="P"/></ap:Connection></ap:ConnectionGroup>
+      <ap:ConnectionGroup Index="1"><ap:Connection><ap:ObjectReference OIdRef="B"/></ap:Connection></ap:ConnectionGroup>
+      <ap:RelationshipViewGroup ViewIndex="0"/>
+      <ap:RelationshipLineShape LineShape="urn:mindjet:RightAngle"/>
+    </ap:Relationship>
+  </ap:Relationships>
+</ap:Map>
+"""
+
+
+@pytest.fixture
+def mm_doc():
+    return MapDocument.from_bytes(make_mmap(MM_STYLE, {"bin/6A1C.bin": b"PIC", "bin/old.png": b"OLD"}))
+
+
+def _names(el):
+    return [c.tag.rsplit("}", 1)[-1] for c in el]
+
+
+def test_mindmanager_pictures(mm_doc):
+    from openmmap.ns import MM
+    p = mm_doc.topic("P")
+    assert p.image_uri == "mmarch://bin/6A1C.bin" and p.image_bytes() == b"PIC"
+    w, h = p.image_size                      # millimetres -> pixels
+    assert abs(w - 148.0) < 0.05 and abs(h - 39.0) < 0.05
+    x = mm_doc.topic("X")
+    assert x.image_uri.startswith("inline:") and x.image_bytes() == b"INLINE"
+    old = mm_doc.topic("L")                  # written by earlier OpenMMap builds: pixels
+    assert old.image_bytes() == b"OLD" and old.image_size == (120.0, 80.0)
+    old.set_image_size(60, 40)               # ... moved to where MindManager expects it
+    assert "Image" not in _names(old.el) and "OneImage" in _names(old.el)
+    assert old.image_size == (60.0, 40.0) and old.image_bytes() == b"OLD"
+
+    t = mm_doc.insert_topic(mm_doc.root, "New")
+    t.set_image(b"NEWPIC", "png", 40, 30)
+    t.has_boundary = True
+    assert _names(t.el) == ["OneBoundary", "OneImage", "Text"], "schema order"
+    size = t.el.find(f"{{{AP_NS}}}OneImage/{{{AP_NS}}}Image/{{{AP_NS}}}ImageSize")
+    assert abs(float(size.get("Width")) - 40 / MM) < 1e-3
+    assert t.image_size == (40.0, 30.0)
+    t.remove_image()
+    assert t.image_uri is None and "OneImage" not in _names(t.el)
+
+
+def test_boundaries_and_groups(mm_doc, tmp_path):
+    b, old = mm_doc.topic("B"), mm_doc.topic("L")
+    assert b.has_boundary and old.has_boundary and b.boundary_group is None
+    old.has_boundary = False
+    assert not old.has_boundary and "Boundary" not in _names(old.el)
+    p, x = mm_doc.topic("P"), mm_doc.topic("X")
+    for t in (p, x):
+        t.set_boundary("grp")
+    assert p.boundary_group == x.boundary_group == "grp"
+    # stored in MindManager's extension element, which its schema allows on every object
+    from openmmap.ns import COR_NS
+    tag = p.el.find(f"{{{AP_NS}}}OneBoundary/{{{AP_NS}}}Boundary")[0]
+    assert tag.tag == f"{{{COR_NS}}}Custom" and tag.get("Index") == "0" and tag.get("Group") == "grp"
+    p.set_boundary(None)
+    assert p.has_boundary and p.boundary_group is None
+    p.set_boundary("grp")
+    path = tmp_path / "groups.mmap"
+    mm_doc.save(str(path))
+    again = MapDocument.load(str(path))
+    assert again.topic("P").boundary_group == "grp"
+    # pasted copies form their own group
+    data = again.export_topics([again.topic("P"), again.topic("X")])
+    ids = again.import_topics(again.root, data)
+    pasted = [again.topic(i).boundary_group for i in ids]
+    assert pasted[0] == pasted[1] and pasted[0] != "grp"
+
+
+def test_relationship_shape(mm_doc):
+    from openmmap.ns import MM
+    rel = mm_doc.relationship("R")
+    c0 = rel.control(0)
+    assert abs(c0[0] - 10 * MM) < 1e-6 and abs(c0[1] + 5 * MM) < 1e-6
+    assert rel.control(1) is None
+    assert rel.line_shape == "angled"         # RightAngle
+    rel.set_controls((20.0, 0.0), (0.0, -38.0))
+    con = rel.el.find(f"{{{AP_NS}}}ConnectionGroup/{{{AP_NS}}}Connection")
+    assert abs(float(con.get("CX")) - 20 / MM) < 1e-3
+    assert rel.control(1) == pytest.approx((0.0, -38.0), abs=1e-3)
+    assert rel.el.find(f"{{{AP_NS}}}AutoRoute").get("AutoRouting") == "false"
+    assert _names(rel.el)[-2:] == ["AutoRoute", "RelationshipLineShape"], "schema order"
+    rel.set_controls(None, None)
+    assert rel.control(0) is None and rel.control(1) is None
+    rel.line_shape = "curved"
+    assert rel.el.find(f"{{{AP_NS}}}RelationshipLineShape").get("LineShape") == "urn:mindjet:Bezier"
+    rel.line_shape = None
+    assert rel.line_shape is None and "RelationshipLineShape" not in _names(rel.el)
