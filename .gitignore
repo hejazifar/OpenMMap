@@ -6,3 +6,8 @@ build/
 dist/
 *.egg-info/
 .~*.mmap
+
+# graphify: knowledge graph and its Claude Code hook (machine-specific path); rebuild with `graphify update .`
+graphify-out/
+.claude/settings.json
+CLAUDE.md
