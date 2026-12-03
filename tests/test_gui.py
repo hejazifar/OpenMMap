@@ -701,6 +701,60 @@ def test_html_export_shows_the_map(app, sample_path, tmp_path):
     ed.close()
 
 
+def test_hover_and_scroll_leave_nothing_behind(app, sample_path):
+    """After hovering topics and scrolling, the canvas on screen must match a full
+    repaint: partial repaints used to leave lines behind (dashed outlines broke
+    where two repaints met, and faint lines stayed with 125 %/150 % scaling)."""
+    from PySide6.QtCore import QEvent, QPoint
+    from PySide6.QtGui import QImage, QMouseEvent, QWheelEvent
+    from openmmap.gui.items import TopicItem
+
+    win = MainWindow()
+    win.resize(1300, 850)
+    win.show()
+    win.open_file(sample_path)
+    ed = win.editor()
+    view, vp = ed.view, ed.view.viewport()
+
+    def settle():
+        for _ in range(3):
+            app.processEvents()
+
+    def on_screen() -> QImage:
+        settle()
+        return win.screen().grabWindow(win.winId()).toImage().convertToFormat(QImage.Format_RGB32)
+
+    def move(pt):
+        QApplication.sendEvent(vp, QMouseEvent(QEvent.MouseMove, QPointF(pt), QPointF(vp.mapToGlobal(pt)),
+                                               Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        settle()
+
+    def wheel(dy, at):
+        QApplication.sendEvent(vp, QWheelEvent(QPointF(at), QPointF(vp.mapToGlobal(at)), QPoint(), QPoint(0, dy),
+                                               Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
+        settle()
+
+    settle()
+    inside = vp.rect().adjusted(20, 20, -20, -20)
+    spots = [view.mapFromScene(it.sceneBoundingRect().center())
+             for it in ed.scene.items() if isinstance(it, TopicItem)]
+    spots = [c for c in spots if inside.contains(c)]
+    assert len(spots) >= 5
+    for c in spots:
+        move(c)
+        move(c + QPoint(4, 3))
+    for c in spots[:4]:
+        move(c)
+        wheel(-120, c)
+    wheel(120, QPoint(10, 10))
+    move(QPoint(3, 3))
+    shown = on_screen()
+    vp.update()
+    assert shown == on_screen(), "the canvas differs from a full repaint after hovering and scrolling"
+    ed.history.mark_saved()
+    win.close()
+
+
 def test_main_window(app, sample_path, tmp_path):
     win = MainWindow()
     win.open_file(sample_path)

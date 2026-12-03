@@ -211,7 +211,11 @@ class MapView(QGraphicsView):
         self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
-        self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
+        # Repaint the whole visible canvas on every change. Partial repaints (and
+        # scrolling by copying pixels) leave faint lines behind with fractional
+        # Windows display scaling (125 %, 150 %) and break dashed outlines where
+        # two repaints meet; a full repaint of even a large map takes ~10 ms.
+        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAcceptDrops(False)
         self.setFrameShape(QFrame.NoFrame)
