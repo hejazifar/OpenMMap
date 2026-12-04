@@ -323,6 +323,9 @@ class MapEditor(QWidget):
     def start_edit(self, oid: str | None = None, select_all: bool = True, initial: str | None = None) -> None:
         self.finish_inline(True)
         oid = oid or self.current
+        if oid is None and self.selected_rel:       # F2 on a relationship edits its label
+            self.edit_relationship_label(initial=initial)
+            return
         item = self.scene.topic_items.get(oid) if oid else None
         if item is None:
             return
@@ -1041,6 +1044,47 @@ class MapEditor(QWidget):
             self.doc.relationship(oid).line_shape = shape
         self.select_relationship(oid)
 
+    def relationship_label(self) -> str:
+        rel = self.doc.relationship(self.selected_rel) if self.selected_rel else None
+        return rel.label if rel is not None else ""
+
+    def set_relationship_label(self, oid: str, text: str) -> None:
+        """Set (or, with empty text, remove) the label on a relationship."""
+        if self.doc.relationship(oid) is None:
+            return
+        with self.change("Relationship label" if text.strip() else "Remove relationship label"):
+            self.doc.relationship(oid).label = text
+        self.select_relationship(oid)
+
+    def edit_relationship_label(self, oid: str | None = None, initial: str | None = None) -> None:
+        """Edit a relationship's label in place, on the middle of its line;
+        ``initial`` replaces the text (typing over it)."""
+        self.finish_inline(True)
+        oid = oid or self.selected_rel
+        rel = self.doc.relationship(oid) if oid else None
+        if rel is None:
+            return
+        if self.selected_rel != oid:
+            self.select_relationship(oid)
+        item = self.scene.rel_items.get(oid)
+        if item is None:
+            return
+        text = rel.label if initial is None else initial
+        rect = item.label_box(text)
+        self.view.ensureVisible(rect, 80, 60)
+        ed = InlineEditor(oid, text, item.label_font, item.label_color, rect, initial is None)
+        ed.committed.connect(self._label_committed)
+        ed.cancelled.connect(self._inline_cancelled)
+        self.scene.addItem(ed)
+        self.scene.inline = ed
+        self.view.setFocus()
+        ed.setFocus()
+
+    def _label_committed(self, oid: str, text: str) -> None:
+        self._remove_inline()
+        self.set_relationship_label(oid, text)
+        self.view.setFocus()
+
     # ================================================================ drag & drop
     def begin_drag(self, oid: str, scene_pos: QPointF) -> bool:
         if oid not in self.selection:
@@ -1293,10 +1337,13 @@ class MapEditor(QWidget):
             return True
         text = event.text()
         if (text and text.isprintable() and text != " "
-                and not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
-                and self.current):
-            self.start_edit(self.current, initial=text)
-            return True
+                and not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))):
+            if self.current:
+                self.start_edit(self.current, initial=text)
+                return True
+            if self.selected_rel:          # typing on a selected relationship labels it
+                self.edit_relationship_label(initial=text)
+                return True
         return False
 
     # ================================================================ view

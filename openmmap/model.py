@@ -948,6 +948,35 @@ class Relationship:
             insert_ordered(self.el, e, RELATIONSHIP_ORDER)
         e.set("LineShape", LINE_SHAPES[value])
 
+    # The label is a topic of its own inside the relationship (<ap:FloatingTopics>),
+    # the place the schema gives for text attached to a relationship.
+    def _label_el(self) -> ET.Element | None:
+        ft = self.el.find(ap("FloatingTopics"))
+        return ft.find(ap("Topic")) if ft is not None else None
+
+    @property
+    def label(self) -> str:
+        """Text shown on the relationship line ('' when it has none)."""
+        el = self._label_el()
+        return Topic(self.doc, el, None, "floating", None).text if el is not None else ""
+
+    @label.setter
+    def label(self, value: str) -> None:
+        value = (value or "").strip()
+        el = self._label_el()
+        if not value:
+            if el is not None:
+                ft = self.el.find(ap("FloatingTopics"))
+                ft.remove(el)
+                if len(ft) == 0:
+                    self.el.remove(ft)
+            return
+        if el is None:
+            ft = ensure_child(self.el, "FloatingTopics", RELATIONSHIP_ORDER)
+            ft.append(MapDocument.new_topic_element(value))
+        else:
+            Topic(self.doc, el, None, "floating", None).text = value
+
 
 # =============================================================================
 class MapDocument:

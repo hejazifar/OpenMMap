@@ -48,7 +48,8 @@ toward the parent = parent topic, across = topic before / after</td></tr>
 <tr><td><b>Ctrl+Shift+R</b></td><td>Relationship (dashed arrow): click the first topic, then the second
 (or select two topics first). Click a relationship to show its handles: drag a round handle
 around its topic to change where the line meets it, a diamond or the line itself to reshape it;
-right-click it for its line shape or to reset it</td></tr>
+double-click it, press F2 or just start typing to give it a label;
+right-click it for its label, line shape or to reset it</td></tr>
 <tr><td><b>Ctrl+Shift+B</b></td><td>Boundary around the selected topic; with several subtopics selected,
 one boundary around all of them</td></tr>
 <tr><td><b>Ctrl+X / C / V</b></td><td>Cut / copy / paste topics (text outlines paste as topics;
@@ -817,6 +818,14 @@ class MainWindow(QMainWindow):
             s = m.addMenu("Sort subtopics")
             s.addActions([a["sort_az"], a["sort_za"], a["sort_prio"], a["sort_due"]])
         elif kind == "relationship":
+            ed = self.editor()
+            has_label = bool(ed.relationship_label()) if ed is not None else False
+            m.addAction("Edit label" if has_label else "Add label",
+                        self._ed(lambda e: e.edit_relationship_label()))
+            if has_label:
+                m.addAction("Remove label",
+                            self._ed(lambda e: e.set_relationship_label(e.selected_rel, "")))
+            m.addSeparator()
             self._rel_shape_menu(m.addMenu("Line shape"))
             m.addAction("Reset shape", self._ed(lambda e: e.reset_relationship_shape()))
             m.addSeparator()

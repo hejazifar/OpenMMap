@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QBrush, QColor, QCursor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsPathItem, QGraphicsRectItem,
                                QGraphicsScene, QGraphicsView, QRubberBand)
 
@@ -101,19 +101,29 @@ class MapScene(QGraphicsScene):
             self.topic_items[n.oid] = item
 
         rel_color = QColor(theme.relationship)
+        label_font = self.label_font()
+        label_text = QColor(theme.sub.text)
+        label_bg = QColor(theme.background)
         for rel in relationships:
             a, b = self.topic_items.get(rel.source), self.topic_items.get(rel.target)
             if a is None or b is None:
                 continue
             item = RelationshipItem(rel.oid, a.node.rect, b.node.rect, rel_color, rel.oid == rel_sel,
                                     rel.line_shape or connector_style, (rel.control(0), rel.control(1)),
-                                    (rel.end_point(0), rel.end_point(1)))
+                                    (rel.end_point(0), rel.end_point(1)), rel.label,
+                                    label_font, label_text, label_bg)
             self.addItem(item)
             self.rel_items[rel.oid] = item
 
         content = self.itemsBoundingRect().adjusted(-600, -400, 600, 400)
         self._rect = content if self._rect is None else self._rect.united(content)
         self.setSceneRect(self._rect)
+
+    def label_font(self) -> QFont:
+        """Font of relationship labels: the theme's, a little smaller than subtopics."""
+        f = QFont(self.theme.font_family)
+        f.setPointSizeF(max(7.5, self.theme.sub.font_size - 1.0))
+        return f
 
     def reset_rect(self) -> None:
         self._rect = None
@@ -266,6 +276,22 @@ class MapView(QGraphicsView):
                 return it
         return None
 
+    def _label_at(self, pos: QPoint):
+        """The relationship whose label is under ``pos``: labels are drawn above
+        topics, so they take the click."""
+        sp = self.mapToScene(pos)
+        for it in self.items(pos):
+            if isinstance(it, RelationshipItem) and it.label and it.label_rect.contains(sp):
+                return it
+        return None
+
+    def _topic_hit(self, pos: QPoint):
+        """The topic under ``pos`` unless a relationship label covers it."""
+        hit = self._hit(pos)
+        if isinstance(hit, TopicItem) and not self.editor.pending_relationship and self._label_at(pos):
+            return None
+        return hit
+
     def _rel_handle_at(self, pos: QPoint):
         """(item, (kind, index)) when ``pos`` is on a handle of the selected relationship."""
         item = self.editor.scene.rel_items.get(self.editor.selected_rel or "")
@@ -300,13 +326,13 @@ class MapView(QGraphicsView):
     def mousePressEvent(self, event) -> None:
         ed = self.editor
         pos = event.position().toPoint()
-        hit = self._hit(pos)
+        hit = self._topic_hit(pos)
         if isinstance(hit, InlineEditor):
             super().mousePressEvent(event)
             return
         if ed.inline_active():
             ed.finish_inline(True)
-            hit = self._hit(pos)
+            hit = self._topic_hit(pos)
         self.setFocus()
         self._moved = False
         self._suppress_double = False
@@ -451,7 +477,7 @@ class MapView(QGraphicsView):
 
     def mouseDoubleClickEvent(self, event) -> None:
         pos = event.position().toPoint()
-        hit = self._hit(pos)
+        hit = self._topic_hit(pos)
         if isinstance(hit, InlineEditor):
             super().mouseDoubleClickEvent(event)
             return
@@ -466,11 +492,15 @@ class MapView(QGraphicsView):
             if part == "topic":
                 self.editor.start_edit(hit.oid)
             return
-        if self._rel_at(pos) is None:
+        rel = self._rel_at(pos)
+        if rel is not None:
+            self._mode, self._rel_drag = None, None
+            self.editor.edit_relationship_label(rel.rel_oid)
+        else:
             self.editor.add_floating_at(self.mapToScene(pos))
 
     def contextMenuEvent(self, event) -> None:
-        hit = self._hit(event.pos())
+        hit = self._topic_hit(event.pos())
         if isinstance(hit, InlineEditor):
             super().contextMenuEvent(event)
             return

@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import (QColor, QFont, QPainter, QPainterPath, QPainterPathStroker,
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPainterPathStroker,
                            QPen, QPolygonF, QTextCursor)
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsTextItem, QStyle,
                                QStyleOptionGraphicsItem)
@@ -575,6 +575,8 @@ def relationship_pen(color: QColor, width: float = 1.8) -> QPen:
 
 
 REL_HANDLE = 5.0    # half-size of the diamond handles on a selected relationship
+LABEL_MAX_W = 180.0  # a relationship label wraps beyond this width
+LABEL_PAD = QPointF(6.0, 2.5)
 
 
 def _dist(a: QPointF, b: QPointF) -> float:
@@ -692,10 +694,12 @@ class RelationshipItem(QGraphicsPathItem):
     relationship is selected, round handles sit where it meets each topic (drag
     one around the topic's outline to move the end) and diamond handles shape it
     (a curve's control points, an angled line's corners). Dragging the line
-    itself bends it."""
+    itself bends it. A label sits on the middle of the line."""
 
     def __init__(self, rel_oid: str, src: QRectF, dst: QRectF, color: QColor, selected: bool,
-                 style: str = "curved", controls=(None, None), ends=(None, None)):
+                 style: str = "curved", controls=(None, None), ends=(None, None), label: str = "",
+                 font: QFont | None = None, text_color: QColor | None = None,
+                 background: QColor | None = None):
         super().__init__()
         self.rel_oid = rel_oid
         self.color = color
@@ -704,6 +708,11 @@ class RelationshipItem(QGraphicsPathItem):
         self.selected = False
         self._ctrl = [controls[0], controls[1]]     # stored offsets, None = automatic
         self._end = [ends[0], ends[1]]
+        self.label = label or ""
+        self.label_font = QFont(font) if font is not None else QFont()
+        self.label_color = QColor(text_color) if text_color is not None else QColor("#22272e")
+        self.label_bg = QColor(background) if background is not None else QColor("white")
+        self.label_rect = QRectF()
         self.handles: list = []      # (kind 'end' | 'ctrl', end index, scene point)
         self.guides: list = []
         self._bounds = QRectF()
@@ -790,11 +799,28 @@ class RelationshipItem(QGraphicsPathItem):
                        [("ctrl", i, q) for i, q in enumerate(ctrl_handles)]
         self.setPath(path)
         self.arrow = _arrow_head(p1, math.atan2(p1.y() - before.y(), p1.x() - before.x()))
+        self.label_rect = self.label_box()
         r = path.boundingRect()
         for _k, _i, h in self.handles:
             r = r.united(QRectF(h.x() - 8, h.y() - 8, 16, 16))
+        if self.label:
+            r = r.united(self.label_rect)
         self._bounds = r.adjusted(-12, -12, 12, 12)
         self.update()
+
+    def label_box(self, text: str | None = None) -> QRectF:
+        """Scene rect of the label (``text``, default the current one), centred on the
+        middle of the line; a placeholder size when there is no text."""
+        text = self.label if text is None else text
+        mid = self.path().pointAtPercent(0.5)
+        fm = QFontMetricsF(self.label_font)
+        if text:
+            br = fm.boundingRect(QRectF(0, 0, LABEL_MAX_W, 1e5), TEXT_FLAGS, text)
+            w, h = br.width(), br.height()
+        else:
+            w, h = 60.0, fm.height()
+        w, h = w + 2 * LABEL_PAD.x(), h + 2 * LABEL_PAD.y()
+        return QRectF(mid.x() - w / 2, mid.y() - h / 2, w, h)
 
     def set_controls(self, c0: QPointF, c1: QPointF) -> None:
         """Fix both control points at these scene positions."""
@@ -877,6 +903,8 @@ class RelationshipItem(QGraphicsPathItem):
         stroker = QPainterPathStroker()
         stroker.setWidth(12)
         path = stroker.createStroke(self.path())
+        if self.label:
+            path.addRect(self.label_rect)
         if self.selected:
             for _k, _i, h in self.handles:
                 path.addEllipse(h, REL_HANDLE + 3, REL_HANDLE + 3)
@@ -903,6 +931,18 @@ class RelationshipItem(QGraphicsPathItem):
         p.setPen(Qt.NoPen)
         p.setBrush(self.color)
         p.drawPolygon(self.arrow)
+        if self.label:
+            # on a patch of the canvas colour, so the dashes do not run through the text
+            box = self.label_rect
+            edge = QColor(self.color)
+            edge.setAlpha(150 if editing else 90)
+            p.setPen(QPen(edge, 1.0))
+            p.setBrush(self.label_bg)
+            p.drawRoundedRect(box, min(8.0, box.height() / 2), min(8.0, box.height() / 2))
+            p.setFont(device_font(self.label_font, p))
+            p.setPen(self.label_color)
+            p.drawText(box.adjusted(LABEL_PAD.x(), LABEL_PAD.y(), -LABEL_PAD.x(), -LABEL_PAD.y()),
+                       TEXT_FLAGS | Qt.TextDontClip, self.label)
         if not editing:
             return
         guide = QColor(self.color)

@@ -40,7 +40,9 @@ You can also install it as a package with `pip install .`, which adds an `openmm
   the branches (curved, angled or straight), or their own (right-click → **Line shape**). Click a
   relationship to show its handles. Drag a round handle around its topic's outline to choose where
   the line meets that topic; drag a diamond handle or the line itself to reshape it. **Reset shape**
-  on the right-click menu goes back to the automatic route.
+  on the right-click menu goes back to the automatic route. To label a relationship, double-click it,
+  press F2 or start typing while it is selected (or right-click → **Add label**); the label sits on
+  the middle of the line.
 - Boundaries around a branch, or one boundary around several selected subtopics (select them, then
   **Boundary**)
 - Collapse and expand with the − button that sits on the branch line where it splits (always visible;
@@ -131,6 +133,11 @@ MindManager has no boundary around several sibling topics. When you draw one in 
 topics gets an ordinary boundary, tagged with a shared group id in a `<cor:Custom>` element (the
 schema's extension point). OpenMMap draws them as one boundary; MindManager shows one boundary around
 each topic.
+
+A relationship's label is stored as a topic inside the relationship (`<ap:FloatingTopics>` in
+`<ap:Relationship>`), which is where the schema puts text attached to a relationship. OpenMMap always
+draws it on the middle of the line and does not store a position for it. FreeMind/Freeplane export and
+import carry it as the arrow's `MIDDLE_LABEL`.
 
 ## Project layout
 

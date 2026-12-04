@@ -39,6 +39,16 @@ class FakeClipboard:
 
 
 @pytest.fixture(autouse=True)
+def isolated_settings(tmp_path):
+    """Keep the tests off the user's own OpenMMap settings (window layout, recent
+    files), and start every test from the default window layout."""
+    from PySide6.QtCore import QSettings
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / "settings"))
+    yield
+
+
+@pytest.fixture(autouse=True)
 def fake_clipboard(monkeypatch):
     cb = FakeClipboard()
     monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: cb))
@@ -701,6 +711,59 @@ def test_html_export_shows_the_map(app, sample_path, tmp_path):
     ed.close()
 
 
+def test_relationship_label(app, sample_path):
+    from PySide6.QtCore import QEvent
+    ed = _open("map")
+    doc = ed.doc
+    a, b = _find(doc, "Research"), _find(doc, "Risks")
+    with ed.change("Add relationship"):
+        oid = doc.add_relationship(a, b).oid
+    item = ed.scene.rel_items[oid]
+    mid = item.path().pointAtPercent(0.5)
+    ed.view.centerOn(mid)
+    QApplication.processEvents()
+
+    _mouse(ed.view, QEvent.MouseButtonDblClick, mid, Qt.LeftButton)     # double-click the line
+    assert ed.inline_active() and ed.selected_rel == oid
+    ed.scene.inline.setPlainText("depends on")
+    ed.finish_inline(True)
+    assert doc.relationship(oid).label == "depends on"
+    item = ed.scene.rel_items[oid]
+    assert item.label == "depends on" and item.label_rect.contains(item.path().pointAtPercent(0.5))
+    assert item.boundingRect().contains(item.label_rect)
+
+    # drawn on the line: the label's text shows on screen
+    ed.view.centerOn(item.label_rect.center())
+    QApplication.processEvents()
+    shot = ed.view.viewport().grab().toImage()
+    box = ed.view.mapFromScene(item.label_rect).boundingRect()
+    dark = sum(1 for x in range(box.left(), box.right()) for y in range(box.top(), box.bottom())
+               if QColor(shot.pixel(x, y)).lightness() < 110)
+    assert dark > 20, "the label text is drawn"
+
+    # the label takes the click, even where it lies over a topic
+    ed.clear_selection()
+    _mouse(ed.view, QEvent.MouseButtonPress, item.label_rect.center(), Qt.LeftButton)
+    _mouse(ed.view, QEvent.MouseButtonRelease, item.label_rect.center(), Qt.NoButton)
+    assert ed.selected_rel == oid and not ed.selection
+
+    ed.handle_key(QKeyEvent(QKeyEvent.KeyPress, Qt.Key_B, Qt.NoModifier, "b"))   # typing replaces it
+    assert ed.inline_active() and ed.scene.inline.toPlainText() == "b"
+    ed.finish_inline(False)                                                     # Esc keeps the old one
+    assert doc.relationship(oid).label == "depends on"
+    ed.start_edit()                                                             # F2
+    assert ed.inline_active() and ed.scene.inline.toPlainText() == "depends on"
+    ed.finish_inline(False)
+
+    ed.undo()
+    assert doc.relationship(oid).label == ""
+    ed.redo()
+    assert doc.relationship(oid).label == "depends on"
+    ed.set_relationship_label(oid, "")
+    assert doc.relationship(oid).label == "" and ed.scene.rel_items[oid].label == ""
+    ed.close()
+
+
 def test_hover_and_scroll_leave_nothing_behind(app, sample_path):
     """After hovering topics and scrolling, the canvas on screen must match a full
     repaint: partial repaints used to leave lines behind (dashed outlines broke
@@ -710,7 +773,7 @@ def test_hover_and_scroll_leave_nothing_behind(app, sample_path):
     from openmmap.gui.items import TopicItem
 
     win = MainWindow()
-    win.resize(1300, 850)
+    win.resize(1600, 1000)      # default layout (see isolated_settings): ~11 topics in view
     win.show()
     win.open_file(sample_path)
     ed = win.editor()
@@ -738,7 +801,7 @@ def test_hover_and_scroll_leave_nothing_behind(app, sample_path):
     inside = vp.rect().adjusted(20, 20, -20, -20)
     spots = [view.mapFromScene(it.sceneBoundingRect().center())
              for it in ed.scene.items() if isinstance(it, TopicItem)]
-    spots = [c for c in spots if inside.contains(c)]
+    spots = [c for c in spots if inside.contains(c)][:15]
     assert len(spots) >= 5
     for c in spots:
         move(c)

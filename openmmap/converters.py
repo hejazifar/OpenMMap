@@ -174,9 +174,11 @@ def to_freemind(doc: MapDocument) -> str:
     for rel in doc.relationships:
         src = root_node.find(f".//node[@ID='ID_{re.sub(r'[^A-Za-z0-9]', '', rel.source or '')[:20]}']")
         if src is not None and rel.target:
-            ET.SubElement(src, "arrowlink", {
+            arrow = ET.SubElement(src, "arrowlink", {
                 "DESTINATION": "ID_" + re.sub(r"[^A-Za-z0-9]", "", rel.target)[:20],
                 "ENDARROW": "Default", "STARTARROW": "None"})
+            if rel.label:                       # Freeplane's label in the middle of the arrow
+                arrow.set("MIDDLE_LABEL", rel.label)
     ET.indent(fm)
     return ET.tostring(fm, encoding="unicode") + "\n"
 
@@ -404,7 +406,7 @@ def from_freemind(path: str) -> MapDocument:
                 html = "".join(ET.tostring(c, encoding="unicode") for c in src)
                 t.set_notes(html)
         for a in n.findall("arrowlink"):
-            arrows.append((n.get("ID"), a.get("DESTINATION")))
+            arrows.append((n.get("ID"), a.get("DESTINATION"), a.get("MIDDLE_LABEL") or ""))
         for hook in n.findall("hook"):
             txt = hook.find("text")
             if txt is not None and txt.text:
@@ -426,10 +428,10 @@ def from_freemind(path: str) -> MapDocument:
         right = [t for t in doc.root.children if sides.get(t.oid, 1) > 0]
         left = [t for t in doc.root.children if sides.get(t.oid, 1) < 0]
         doc.arrange_main_topics(right, left)
-    for src, dst in arrows:
+    for src, dst, label in arrows:
         a, b = doc.topic(id_map.get(src)), doc.topic(id_map.get(dst))
         if a is not None and b is not None:
-            doc.add_relationship(a, b)
+            doc.add_relationship(a, b).label = label
     return doc
 
 

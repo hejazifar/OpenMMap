@@ -451,3 +451,33 @@ def test_relationship_end_points(mm_doc):
     rel.set_end_points(None, None)
     assert rel.end_point(1) is None and con.get("EndPointCX") == "0."
     assert rel.el.find(f"{{{AP_NS}}}AutoRoute").get("AutoRouting") == "true"
+
+
+def test_relationship_label(mm_doc, tmp_path):
+    rel = mm_doc.relationship("R")
+    n_topics = len(list(mm_doc.all_topics()))
+    assert rel.label == ""
+    rel.label = "  depends on  "
+    assert rel.label == "depends on"
+    names = _names(rel.el)
+    assert names.index("FloatingTopics") == names.index("ConnectionGroup") + 2, "after both ConnectionGroups"
+    topic = rel.el.find(f"{{{AP_NS}}}FloatingTopics/{{{AP_NS}}}Topic")
+    assert topic.get("OId") and topic.find(f"{{{AP_NS}}}Text").get("PlainText") == "depends on"
+    rel.label = "blocks"                          # edits the same label topic
+    assert len(rel.el.find(f"{{{AP_NS}}}FloatingTopics")) == 1 and rel.label == "blocks"
+
+    out = tmp_path / "label.mmap"
+    mm_doc.save(str(out))
+    d = MapDocument.load(str(out))
+    assert d.relationship("R").label == "blocks"
+    assert len(list(d.all_topics())) == n_topics, "the label is not a topic of the map"
+    assert d.topic(topic.get("OId")) is None
+
+    fm = tmp_path / "label.mm"
+    fm.write_text(converters.to_freemind(d), encoding="utf-8")
+    assert 'MIDDLE_LABEL="blocks"' in fm.read_text(encoding="utf-8")
+    assert converters.from_freemind(str(fm)).relationships[0].label == "blocks"
+
+    rel = d.relationship("R")
+    rel.label = ""
+    assert rel.label == "" and "FloatingTopics" not in _names(rel.el)
